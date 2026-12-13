@@ -48,6 +48,33 @@ class WorldTpsBarTest {
     }
 
     @Test
+    void msptMeasuresWorkRatherThanTimeBetweenStarts() {
+        final WorldTickPacing pacing = new WorldTickPacing();
+        assertNull(pacing.averageMspt(0L, TARGET));
+        pacing.completedTick(0L, MS);
+        assertNull(pacing.averageMspt(MS, TARGET));
+        pacing.completedTick(100 * MS, 103 * MS);
+        pacing.completedTick(200 * MS, 207 * MS);
+        assertEquals(10.0, pacing.average(207 * MS, TARGET));
+        assertEquals(5.0, pacing.averageMspt(207 * MS, TARGET), 1.0E-6);
+        assertNull(pacing.averageMspt(208 * MS + WorldTickPacing.WINDOW_NANOS, TARGET));
+        pacing.resetForEmptyPause();
+        assertNull(pacing.averageMspt(207 * MS, TARGET));
+    }
+
+    @Test
+    void titleShowsBothMetricsAndProgressStillUsesTps() {
+        var server = WorldTpsBar.display("Server", 20.0, 4.125, 20.0F);
+        assertEquals("Server (5s) | TPS: 20.0 | MSPT: 4.13", server.title().getString());
+        assertEquals(1.0F, server.progress());
+        var world = WorldTpsBar.display("minecraft:the_nether", 10.0, 0.0, 20.0F);
+        assertEquals("minecraft:the_nether (5s) | TPS: 10.0 | MSPT: 0.00", world.title().getString());
+        assertEquals(0.5F, world.progress());
+        assertEquals("Server (5s) | TPS: N/A | MSPT: N/A",
+            WorldTpsBar.display("Server", null, Double.NaN, 20.0F).title().getString());
+    }
+
+    @Test
     void intentionalEmptyPauseStartsANewSampleWindowEvenWhenShort() {
         final WorldTickPacing pacing = new WorldTickPacing();
         pacing.completedTick(0L, MS);

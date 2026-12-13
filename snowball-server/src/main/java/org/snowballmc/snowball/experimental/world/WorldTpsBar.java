@@ -62,7 +62,7 @@ public final class WorldTpsBar {
         } else {
             final ServerBossEvent bar = new ServerBossEvent(UUID.randomUUID(), Component.empty(), BossEvent.BossBarColor.GREEN, BossEvent.BossBarOverlay.PROGRESS);
             final ServerLevel world = ExperimentalConfig.current().world().showTpsOfServerInsteadOfWorld() ? null : player.level();
-            display(world, null, server.tickRateManager().tickrate()).apply(bar);
+            measure(server, world, net.minecraft.util.Util.getNanos(), server.tickRateManager().nanosecondsPerTick(), server.tickRateManager().tickrate()).apply(bar);
             bar.addPlayer(player);
             connection.snowball$tpsBar = bar;
         }
@@ -89,22 +89,33 @@ public final class WorldTpsBar {
             final ServerLevel world = serverMode ? null : player.level();
             Display display = displays.get(world);
             if (display == null) {
-                final Double tps = world == null ? server.tickTimes5s.getTPSAverage(null, interval) : world.snowball$getWorldTickPacing(now, interval);
-                display = display(world, tps, target);
+                display = measure(server, world, now, interval, target);
                 displays.put(world, display);
             }
             display.apply(bar);
         }
     }
 
-    private static Display display(final @Nullable ServerLevel world, final @Nullable Double tps, final float target) {
-        final boolean measured = tps != null && Double.isFinite(tps) && tps > 0.0;
-        final String scope = world == null ? "Server" : world.dimension().identifier().toString();
-        final String value = measured ? String.format(Locale.ROOT, "%.1f", tps) : "N/A";
-        return new Display(Component.literal(scope + " TPS (5s tick pacing): " + value), measured ? (float)Math.min(tps / target, 1.0) : 0.0F);
+    private static Display measure(final MinecraftServer server, final @Nullable ServerLevel world,
+                                   final long now, final long interval, final float target) {
+        if (world == null) {
+            final var data = server.getMSPTData5s();
+            return display("Server", server.tickTimes5s.getTPSAverage(null, interval), data == null ? null : data.avg(), target);
+        }
+        return display(world.dimension().identifier().toString(), world.snowball$getWorldTickPacing(now, interval),
+            world.snowball$getWorldMspt(now, interval), target);
     }
 
-    private record Display(Component title, float progress) {
+    static Display display(final String scope, final @Nullable Double tps, final @Nullable Double mspt, final float target) {
+        final boolean measured = tps != null && Double.isFinite(tps) && tps > 0.0;
+        final String rate = measured ? String.format(Locale.ROOT, "%.1f", tps) : "N/A";
+        final String duration = mspt != null && Double.isFinite(mspt) && mspt >= 0.0
+            ? String.format(Locale.ROOT, "%.2f", mspt) : "N/A";
+        return new Display(Component.literal(scope + " (5s) | TPS: " + rate + " | MSPT: " + duration),
+            measured ? (float)Math.min(tps / target, 1.0) : 0.0F);
+    }
+
+    record Display(Component title, float progress) {
         void apply(final ServerBossEvent bar) {
             bar.setName(this.title);
             bar.setProgress(this.progress);

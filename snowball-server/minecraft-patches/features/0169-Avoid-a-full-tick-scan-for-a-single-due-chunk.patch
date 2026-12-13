@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Sat, 12 Dec 2026 22:16:00 +0800
+Subject: [PATCH] Avoid a full tick scan for a single due chunk
+
+Keep a conservative lower bound for all other chunk deadlines. Use the
+normal run queue and budget, and fall back to the original merge on ties.
+
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -32,7 +32,10 @@
+     private static final Comparator<LevelChunkTicks<?>> CONTAINER_DRAIN_ORDER = (o1, o2) -> ScheduledTick.INTRA_TICK_DRAIN_ORDER.compare(o1.peek(), o2.peek());
+     private final LongPredicate tickCheck;
+     // SnowBall - A stale lower bound after removal can only cause an extra scan.
+-    private long snowball$earliestTick = Long.MAX_VALUE;
++    private long snowball$earliestTick = Long.MAX_VALUE;
++    // Strictly before this bound, only the recorded chunk could be due. Equal bounds force a scan.
++    private long snowball$otherDeadline = Long.MAX_VALUE;
++    private long snowball$firstChunk;
+     private final Long2ObjectMap<LevelChunkTicks<T>> allContainers = new Long2ObjectOpenHashMap<>();
+     private final Long2LongMap nextTickForContainer = Util.make(new Long2LongOpenHashMap(), m -> m.defaultReturnValue(Long.MAX_VALUE));
+     private final Queue<LevelChunkTicks<T>> containersToTick = new PriorityQueue<>(CONTAINER_DRAIN_ORDER);
+@@ -98,7 +101,12 @@
+             profiler.incrementCounter("containersToTick", 0);
+             return;
+         }
+-        this.sortContainersToTick(currentTick);
++        if (currentTick < this.snowball$otherDeadline && maxTicksToProcess > 0
++            && this.containersToTick.isEmpty() && this.toRunThisTick.isEmpty()) {
++            this.snowball$collectSingleChunk(currentTick, maxTicksToProcess, profiler);
++            return;
++        }
++        this.sortContainersToTick(currentTick);
+         profiler.incrementCounter("containersToTick", this.containersToTick.size());
+         this.drainContainers(currentTick, maxTicksToProcess);
+         if (!this.containersToTick.isEmpty()) {
+@@ -106,7 +114,47 @@
+         }
+     }
+ 
+-    private void sortContainersToTick(final long currentTick) {
++    private void snowball$collectSingleChunk(final long currentTick, final int limit, final ProfilerFiller profiler) {
++        final long key = this.snowball$firstChunk;
++        // Clearing or unloading a chunk may leave a stale hint. The map and live queue are authoritative.
++        final long deadline = this.nextTickForContainer.get(key);
++        if (deadline > currentTick) {
++            this.snowball$earliestTick = Math.min(deadline, this.snowball$otherDeadline);
++            profiler.incrementCounter("containersToTick", 0);
++            return;
++        }
++        final LevelChunkTicks<T> chunk = this.allContainers.get(key);
++        final ScheduledTick<T> head = chunk == null ? null : chunk.peek();
++        if (head == null) {
++            this.nextTickForContainer.remove(key);
++            this.snowball$earliestTick = this.snowball$otherDeadline;
++            profiler.incrementCounter("containersToTick", 0);
++            return;
++        }
++        if (head.triggerTick() > currentTick) {
++            this.nextTickForContainer.put(key, head.triggerTick());
++            this.snowball$earliestTick = Math.min(head.triggerTick(), this.snowball$otherDeadline);
++            profiler.incrementCounter("containersToTick", 0);
++            return;
++        }
++        if (!this.tickCheck.test(key)) {
++            profiler.incrementCounter("containersToTick", 0);
++            return;
++        }
++        this.nextTickForContainer.remove(key);
++        this.snowball$earliestTick = this.snowball$otherDeadline;
++        profiler.incrementCounter("containersToTick", 1);
++        this.scheduleForThisTick(chunk.poll());
++        if (chunk.peek() != null) {
++            this.drainFromCurrentContainer(this.containersToTick, chunk, currentTick, limit);
++            final ScheduledTick<T> next = chunk.peek();
++            if (next != null) {
++                this.updateContainerScheduling(next);
++            }
++        }
++    }
++
++    private void sortContainersToTick(final long currentTick) {
+         long earliest = Long.MAX_VALUE;
+         ObjectIterator<Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
+ 
+@@ -137,7 +185,8 @@
+                 earliest = Math.min(earliest, nextTick);
+             }
+         }
+-        this.snowball$earliestTick = earliest;
++        // No unique winner is assumed after a full scan.
++        this.snowball$earliestTick = this.snowball$otherDeadline = earliest;
+     }
+ 
+     private void drainContainers(final long currentTick, final int maxTicksToProcess) {
+@@ -169,7 +218,15 @@
+ 
+     private void snowball$recordDeadline(final long chunkKey, final long deadline) {
+         this.nextTickForContainer.put(chunkKey, deadline);
+-        this.snowball$earliestTick = Math.min(this.snowball$earliestTick, deadline);
++        if (deadline < this.snowball$earliestTick) {
++            if (chunkKey != this.snowball$firstChunk) {
++                this.snowball$otherDeadline = this.snowball$earliestTick;
++                this.snowball$firstChunk = chunkKey;
++            }
++            this.snowball$earliestTick = deadline;
++        } else if (chunkKey != this.snowball$firstChunk) {
++            this.snowball$otherDeadline = Math.min(this.snowball$otherDeadline, deadline);
++        }
+     }
+ 
+     private void drainFromCurrentContainer(

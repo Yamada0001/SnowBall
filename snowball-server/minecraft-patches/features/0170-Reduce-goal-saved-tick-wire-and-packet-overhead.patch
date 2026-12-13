@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Sat, 12 Dec 2026 22:41:00 +0800
+Subject: [PATCH] Reduce goal, saved tick, wire and packet overhead
+
+diff --git a/net/minecraft/network/VarInt.java b/net/minecraft/network/VarInt.java
+--- a/net/minecraft/network/VarInt.java
++++ b/net/minecraft/network/VarInt.java
+@@ -59,6 +59,17 @@
+         } else if ((value & (0xFFFFFFFF << 14)) == 0) {
+             int s = (value & 0x7F | 0x80) << 8 | (value >>> 7);
+             output.writeShort(s);
++        } else if (output.writableBytes() >= MAX_VARINT_SIZE && output.order() == java.nio.ByteOrder.BIG_ENDIAN) {
++            // SnowBall - Coalesce continuation bytes without changing short-buffer failure semantics.
++            final int prefix = (value & 127 | 128) << 16 | (value >>> 7 & 127 | 128) << 8 | (value >>> 14 & 127);
++            if (value >>> 21 == 0) {
++                output.writeMedium(prefix);
++            } else if (value >>> 28 == 0) {
++                output.writeInt((prefix | 128) << 8 | value >>> 21);
++            } else {
++                output.writeInt((prefix | 128) << 8 | (value >>> 21 & 127 | 128));
++                output.writeByte(value >>> 28);
++            }
+         } else {
+             writeSlow(output, value);
+         }
+diff --git a/net/minecraft/world/entity/ai/goal/GoalSelector.java b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+--- a/net/minecraft/world/entity/ai/goal/GoalSelector.java
++++ b/net/minecraft/world/entity/ai/goal/GoalSelector.java
+@@ -1,9 +1,7 @@
+ package net.minecraft.world.entity.ai.goal;
+ 
+ import it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet;
+-import java.util.EnumMap;
+-import java.util.EnumSet;
+-import java.util.Map;
++import java.util.Arrays;
+ import java.util.Set;
+ import java.util.function.Predicate;
+ import net.minecraft.util.profiling.Profiler;
+@@ -21,7 +19,11 @@
+             return false;
+         }
+     };
+-    private final Map<Goal.Flag, WrappedGoal> lockedFlags = new EnumMap<>(Goal.Flag.class);
++    private final WrappedGoal[] lockedFlags = new WrappedGoal[GOAL_FLAG_VALUES.length];
++
++    public GoalSelector() {
++        Arrays.fill(this.lockedFlags, NO_GOAL);
++    }
+     private final Set<WrappedGoal> availableGoals = new ObjectLinkedOpenHashSet<>();
+     private static final Goal.Flag[] GOAL_FLAG_VALUES = Goal.Flag.values(); // Paper - remove streams from GoalSelector
+     private final ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<net.minecraft.world.entity.ai.goal.Goal.Flag> goalTypes = new ca.spottedleaf.moonrise.common.set.OptimizedSmallEnumSet<>(Goal.Flag.class); // Paper - remove streams from GoalSelector
+@@ -109,14 +111,14 @@
+         return goal.getFlags().hasCommonElements(disabledFlags);
+     }
+ 
+-    private static boolean goalCanBeReplacedForAllFlags(final WrappedGoal goal, final Map<Goal.Flag, WrappedGoal> lockedFlags) {
++    private static boolean goalCanBeReplacedForAllFlags(final WrappedGoal goal, final WrappedGoal[] lockedFlags) {
+         long flagIterator = goal.getFlags().getBackingSet();
+         final int flagSize = goal.getFlags().size();
+         for (int i = 0; i < flagSize; ++i) {
+             final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
+             flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
+             // Paper end - Perf: optimize goal types
+-            if (!lockedFlags.getOrDefault(flag, NO_GOAL).canBeReplacedBy(goal)) {
++            if (!lockedFlags[flag.ordinal()].canBeReplacedBy(goal)) {
+                 return false;
+             }
+         }
+@@ -149,7 +151,13 @@
+             }
+         }
+ 
+-        this.lockedFlags.entrySet().removeIf(entry -> !entry.getValue().isRunning());
++        // SnowBall - Keep cleanup before goal admission, including goals stopped by plugins.
++        for (int i = 0; i < this.lockedFlags.length; ++i) {
++            final WrappedGoal owner = this.lockedFlags[i];
++            if (owner != NO_GOAL && !owner.isRunning()) {
++                this.lockedFlags[i] = NO_GOAL;
++            }
++        }
+         profiler.pop();
+         profiler.push("goalUpdate");
+ 
+@@ -162,9 +170,9 @@
+                     final Goal.Flag flag = GOAL_FLAG_VALUES[Long.numberOfTrailingZeros(flagIterator)];
+                     flagIterator ^= ca.spottedleaf.common.util.IntegerUtil.getTrailingBit(flagIterator);
+                     // Paper end
+-                    WrappedGoal currentGoal = this.lockedFlags.getOrDefault(flag, NO_GOAL);
++                    WrappedGoal currentGoal = this.lockedFlags[flag.ordinal()];
+                     currentGoal.stop();
+-                    this.lockedFlags.put(flag, goal);
++                    this.lockedFlags[flag.ordinal()] = goal;
+                 }
+ 
+                 goal.start();
+diff --git a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+--- a/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
++++ b/net/minecraft/world/level/redstone/RedstoneWireEvaluator.java
+@@ -8,6 +8,7 @@
+ import org.jspecify.annotations.Nullable;
+ 
+ public abstract class RedstoneWireEvaluator {
++    private static final Direction[] HORIZONTAL = Direction.Plane.HORIZONTAL.stream().toArray(Direction[]::new);
+     protected final RedstoneWireBlock wireBlock;
+ 
+     protected RedstoneWireEvaluator(final RedstoneWireBlock wireBlock) {
+@@ -29,15 +30,16 @@
+     protected int getIncomingWireSignal(final Level level, final BlockPos pos) {
+         int wireSignal = 0;
+ 
+-        for (Direction direction : Direction.Plane.HORIZONTAL) {
++        final BlockPos abovePos = pos.above();
++        for (Direction direction : HORIZONTAL) {
+             BlockPos neighborPos = pos.relative(direction);
+             BlockState neighborState = level.getBlockState(neighborPos);
+             wireSignal = Math.max(wireSignal, this.getWireSignal(neighborPos, neighborState));
+-            BlockPos abovePos = pos.above();
+-            if (neighborState.isRedstoneConductor(level, neighborPos) && !level.getBlockState(abovePos).isRedstoneConductor(level, abovePos)) {
++            final boolean conductor = neighborState.isRedstoneConductor(level, neighborPos);
++            if (conductor && !level.getBlockState(abovePos).isRedstoneConductor(level, abovePos)) {
+                 BlockPos aboveNeighborPos = neighborPos.above();
+                 wireSignal = Math.max(wireSignal, this.getWireSignal(aboveNeighborPos, level.getBlockState(aboveNeighborPos)));
+-            } else if (!neighborState.isRedstoneConductor(level, neighborPos)) {
++            } else if (!conductor) {
+                 BlockPos belowNeighborPos = neighborPos.below();
+                 wireSignal = Math.max(wireSignal, this.getWireSignal(belowNeighborPos, level.getBlockState(belowNeighborPos)));
+             }
+diff --git a/net/minecraft/world/ticks/SavedTick.java b/net/minecraft/world/ticks/SavedTick.java
+--- a/net/minecraft/world/ticks/SavedTick.java
++++ b/net/minecraft/world/ticks/SavedTick.java
+@@ -42,8 +42,17 @@
+     }
+ 
+     public static <T> List<SavedTick<T>> filterTickListForChunk(final List<SavedTick<T>> savedTicks, final ChunkPos chunkPos) {
+-        long posKey = chunkPos.pack();
+-        return savedTicks.stream().filter(tick -> ChunkPos.pack(tick.pos()) == posKey).toList();
++        final long posKey = chunkPos.pack();
++        if (savedTicks.isEmpty()) {
++            return List.of();
++        }
++        // SnowBall - A decoded chunk normally owns every entry. Preserve snapshot semantics for mutable lists.
++        for (SavedTick<T> tick : savedTicks) {
++            if (ChunkPos.pack(tick.pos()) != posKey) {
++                return savedTicks.stream().filter(entry -> ChunkPos.pack(entry.pos()) == posKey).toList();
++            }
++        }
++        return List.copyOf(savedTicks);
+     }
+ 
+     public ScheduledTick<T> unpack(final long currentTick, final long currentSubTick) {

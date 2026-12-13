@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Sun, 13 Dec 2026 07:22:00 +0800
+Subject: [PATCH] Expose world MSPT and skip disconnected packet fallbacks
+
+diff --git a/net/minecraft/network/PacketSendListener.java b/net/minecraft/network/PacketSendListener.java
+--- a/net/minecraft/network/PacketSendListener.java
++++ b/net/minecraft/network/PacketSendListener.java
+@@ -22,7 +22,11 @@
+     public static ChannelFutureListener exceptionallySend(final Supplier<@Nullable Packet<?>> handler) {
+         return future -> {
+             if (!future.isSuccess()) {
++                // SnowBall - A disconnected channel cannot deliver a fallback. Keep other failures visible.
++                if (future.cause() instanceof java.nio.channels.ClosedChannelException && !future.channel().isOpen()) {
++                    return;
++                }
+                 Packet<?> newPacket = handler.get();
+                 if (newPacket != null) {
+                     LOGGER.warn("Failed to deliver packet, sending fallback {}", newPacket.type(), future.cause());
+                     future.channel().writeAndFlush(newPacket, future.channel().voidPromise());
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -986,7 +986,12 @@
+         return pacing == null ? null : pacing.average(now, targetInterval);
+     }
+ 
++    public @Nullable Double snowball$getWorldMspt(final long now, final long targetInterval) {
++        final var pacing = this.snowball$worldTickPacing;
++        return pacing == null ? null : pacing.averageMspt(now, targetInterval);
++    }
++
+     // SnowBall - coordinator only, in the empty-pause branch that skips world tick dispatch.
+     public void snowball$resetWorldTickPacingForEmptyPause() {
+         if (this.snowball$worldTickPacing != null) {
+             this.snowball$worldTickPacing.resetForEmptyPause();

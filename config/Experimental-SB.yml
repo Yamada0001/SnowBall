@@ -27,7 +27,7 @@ async:
     disable-hard-throw: false
     # 世界并行配置有效时，允许在线玩家用 /tpsbar 开关 TPS 栏；不要求当前世界正由 worker 执行。
     use-per-world-tps-bar: true
-    # true 显示全服 TPS，false 显示玩家当前维度的 TPS；按最近约 5 秒的 tick 节奏计算，不是 MSPT。
+    # true 显示全服，false 显示玩家当前维度；同时显示约 5 秒的 TPS 和平均 MSPT（每 tick 实际耗时，毫秒）。
     show-tps-of-server-instead-of-world: true
 
   parallel-sensors:

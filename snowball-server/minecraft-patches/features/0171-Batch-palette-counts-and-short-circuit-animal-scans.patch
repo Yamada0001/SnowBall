@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Sat, 12 Dec 2026 23:08:00 +0800
+Subject: [PATCH] Batch palette counts and short circuit animal scans
+
+diff --git a/net/minecraft/util/SimpleBitStorage.java b/net/minecraft/util/SimpleBitStorage.java
+--- a/net/minecraft/util/SimpleBitStorage.java
++++ b/net/minecraft/util/SimpleBitStorage.java
+@@ -421,20 +421,33 @@
+         final long mask = (1L << bits) - 1L;
+         final int size = this.size;
+ 
+-        if (bits <= 6) {
++        // SnowBall - Local palettes need at most 256 slots. A full word contains
++        // identical IDs iff every adjacent pair agrees, ignoring high padding.
++        if (bits <= 8) {
++            final long adjacentMask = (1L << (bits * (valuesPerLong - 1))) - 1L;
+             final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[] byPaletteId = new ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry[1 << bits];
+             final java.util.List<ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry> ret = new java.util.ArrayList<>(1 << bits);
+ 
+             int index = 0;
+ 
+-            for (long value : this.data) {
+-                int li = 0;
+-                do {
+-                    final int paletteIdx = (int)(value & mask);
+-                    value >>= bits;
+-                    ++li;
+-
+-                    final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry ifPresent = byPaletteId[paletteIdx];
++            for (long value : this.data) {
++                if (((value ^ (value >>> bits)) & adjacentMask) == 0L) {
++                    final var repeated = byPaletteId[(int)(value & mask)];
++                    // First encounters and random-ticking coordinates still use the normal path.
++                    if (repeated != null && repeated.coords == null) {
++                        final int run = Math.min(valuesPerLong, size - index);
++                        repeated.count += run;
++                        index += run;
++                        continue;
++                    }
++                }
++                int li = 0;
++                do {
++                    final int paletteIdx = (int)(value & mask);
++                    value >>= bits;
++                    ++li;
++
++                    final ca.spottedleaf.moonrise.patches.block_counting.BlockCountingEntry ifPresent = byPaletteId[paletteIdx];
+                     if (ifPresent != null) {
+                         ++ifPresent.count;
+                         if (ifPresent.coords != null) {
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -3960,15 +3960,7 @@
+             if (this.level() instanceof ServerLevel serverLevel) {
+                 // Paper - don't run getEntities if we're not going to use its result; moved up
+                 if (maxCramming > 0 && pushableEntities.size() > maxCramming - 1 && this.random.nextInt(4) == 0) {
+-                    int count = 0;
+-
+-                    for (Entity entity : pushableEntities) {
+-                        if (!entity.isPassenger()) {
+-                            count++;
+-                        }
+-                    }
+-
+-                    if (count > maxCramming - 1) {
++                    if (snowball$reachesCrammingLimit(pushableEntities, maxCramming)) {
+                         this.hurtServer(serverLevel, this.damageSources().cramming(), 6.0F);
+                     }
+                 }
+@@ -3989,7 +3981,18 @@
+         }
+     }
+ 
+-    protected void checkAutoSpinAttack(final AABB old, final AABB current) {
++    // SnowBall - Only the threshold matters. Do not truncate the actual push list.
++    static boolean snowball$reachesCrammingLimit(final List<Entity> nearby, final int limit) {
++        int needed = limit;
++        for (Entity entity : nearby) {
++            if (!entity.isPassenger() && --needed == 0) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    protected void checkAutoSpinAttack(final AABB old, final AABB current) {
+         AABB minmax = old.minmax(current);
+         List<Entity> entities = this.level().getEntities(this, minmax);
+         int skippedAttackedEntitiesCounter = 0; // Paper - entity attempt spin attack event / hidden entities - count entities that are retroactively not part of the list
+diff --git a/net/minecraft/world/entity/ai/goal/FollowParentGoal.java b/net/minecraft/world/entity/ai/goal/FollowParentGoal.java
+--- a/net/minecraft/world/entity/ai/goal/FollowParentGoal.java
++++ b/net/minecraft/world/entity/ai/goal/FollowParentGoal.java
+@@ -32,7 +32,11 @@
+ 
+         for (Animal parent : parents) {
+             if (parent.getAge() >= 0) {
+-                double distSqr = this.animal.distanceToSqr(parent);
++                double distSqr = this.animal.distanceToSqr(parent);
++                // SnowBall - The minimum can only decrease; a nearby adult rules out following.
++                if (distSqr < 9.0) {
++                    return false;
++                }
+                 if (!(distSqr > closestDistSqr)) {
+                     closestDistSqr = distSqr;
+                     closest = parent;
+@@ -44,11 +48,7 @@
+             return false;
+         }
+ 
+-        if (closestDistSqr < 9.0) {
+-            return false;
+-        }
+-
+-        this.parent = closest;
++        this.parent = closest;
+         return true;
+     }
+ 

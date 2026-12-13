@@ -1,0 +1,47 @@
+// ./gradlew -I scripts/DenseWorld.gradle :snowball-server:denseWorldBenchmark
+gradle.projectsEvaluated {
+    def p = gradle.rootProject.project(':snowball-server')
+    def dir = 'build/dense-0171/base'
+    def copy = p.tasks.register('copyDenseBaseline', Sync) {
+        from(p.file('src/minecraft/java')) {
+            include 'net/minecraft/util/SimpleBitStorage.java', 'net/minecraft/world/entity/LivingEntity.java',
+                'net/minecraft/world/entity/ai/goal/FollowParentGoal.java'
+        }
+        from(gradle.rootProject.file('paper-server')) {
+            include 'src/main/java/io/papermc/paper/plugin/entrypoint/dependency/MetaDependencyTree.java',
+                'src/main/java/io/papermc/paper/plugin/entrypoint/dependency/BootstrapMetaDependencyTree.java',
+                'src/main/java/io/papermc/paper/plugin/storage/SimpleProviderStorage.java'
+        }
+        into gradle.rootProject.file(dir)
+        outputs.upToDateWhen { false }
+    }
+    def reverse = p.tasks.register('restoreDenseBaseline', Exec) {
+        dependsOn copy
+        workingDir gradle.rootProject.projectDir
+        commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+            p.file('minecraft-patches/features/0171-Batch-palette-counts-and-short-circuit-animal-scans.patch'),
+            p.file('paper-patches/features/0019-Reuse-owned-plugin-dependency-traversals.patch')
+    }
+    def baseline = p.tasks.register('compileDenseBaseline', JavaCompile) {
+        dependsOn p.tasks.named('classes'), reverse
+        source gradle.rootProject.file(dir)
+        classpath = p.sourceSets.main.output + p.sourceSets.main.compileClasspath
+        destinationDirectory = gradle.rootProject.layout.buildDirectory.dir('dense-0171/classes')
+        options.encoding = 'UTF-8'
+        options.compilerArgs.add('-proc:none')
+    }
+    def previous = null
+    ['base1','new1','new2','base2','base3','new3'].each { variant ->
+        def last = previous
+        previous = p.tasks.register('dense_' + variant, JavaExec) {
+            dependsOn p.tasks.named('testClasses'), baseline
+            if (last != null) dependsOn last
+            def runtime = p.sourceSets.test.runtimeClasspath
+            classpath = variant.startsWith('base') ? p.files(baseline) + runtime : runtime
+            workingDir = p.layout.buildDirectory.get().asFile
+            mainClass = 'net.minecraft.world.entity.DenseWorldBenchmark'
+            jvmArgs '-Xms768m', '-Xmx768m', '--enable-native-access=ALL-UNNAMED'
+        }
+    }
+    p.tasks.register('denseWorldBenchmark') { dependsOn previous }
+}

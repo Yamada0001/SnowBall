@@ -1,0 +1,42 @@
+// ./gradlew -I scripts/ServerHotPaths.gradle :snowball-server:serverHotPaths
+// Compile the 0169 baseline from a disposable copy. Do not touch the actual source tree.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject.project(':snowball-server')
+    def dir = 'build/hot-paths-0170/base'
+    def copy = p.tasks.register('copyHotPaths', Sync) {
+        from(p.file('src/minecraft/java')) {
+            include 'net/minecraft/world/entity/ai/goal/GoalSelector.java', 'net/minecraft/world/ticks/SavedTick.java',
+                'net/minecraft/network/VarInt.java', 'net/minecraft/world/level/redstone/RedstoneWireEvaluator.java'
+        }
+        into gradle.rootProject.file(dir)
+        outputs.upToDateWhen { false }
+    }
+    def reverse = p.tasks.register('prepareHotPaths', Exec) {
+        dependsOn copy
+        workingDir gradle.rootProject.projectDir
+        commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+            p.file('minecraft-patches/features/0170-Reduce-goal-saved-tick-wire-and-packet-overhead.patch')
+    }
+    def baseline = p.tasks.register('compileHotPaths', JavaCompile) {
+        dependsOn p.tasks.named('classes'), reverse
+        source gradle.rootProject.file(dir)
+        classpath = p.sourceSets.main.output + p.sourceSets.main.compileClasspath
+        destinationDirectory = gradle.rootProject.layout.buildDirectory.dir('hot-paths-0170/classes')
+        options.encoding = 'UTF-8'
+        options.compilerArgs.add('-proc:none')
+    }
+    def previous = null
+    ['base1', 'new1', 'new2', 'base2', 'base3', 'new3'].each { variant ->
+        def last = previous
+        previous = p.tasks.register('hotPaths_' + variant, JavaExec) {
+            dependsOn p.tasks.named('testClasses'), baseline
+            if (last != null) dependsOn last
+            def runtime = p.sourceSets.test.runtimeClasspath
+            classpath = variant.startsWith('base') ? p.files(baseline) + runtime : runtime
+            mainClass = 'org.snowballmc.snowball.ServerHotPathsBenchmark'
+            workingDir = p.layout.buildDirectory.get().asFile
+            jvmArgs '-Xms512m', '-Xmx512m', '--enable-native-access=ALL-UNNAMED'
+        }
+    }
+    p.tasks.register('serverHotPaths') { dependsOn previous }
+}

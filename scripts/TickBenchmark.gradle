@@ -1,0 +1,57 @@
+// ./gradlew -I scripts/TickBenchmark.gradle :snowball-server:tickBenchmark
+// Reverse patches only in isolated copies. Run each version once in each position.
+gradle.projectsEvaluated {
+    def p = gradle.rootProject.project(':snowball-server')
+    def variants = [:]
+    ['original', 'previous'].each { name ->
+        def dir = 'build/tick-benchmark/' + name
+        def copy = p.tasks.register('copyTicks_' + name, Sync) {
+            from(p.file('src/minecraft/java')) {
+                include 'net/minecraft/resources/Identifier.java',
+                    'net/minecraft/world/entity/InsideBlockEffectApplier.java',
+                    'net/minecraft/world/ticks/LevelTicks.java'
+            }
+            into gradle.rootProject.file(dir)
+            outputs.upToDateWhen { false }
+        }
+        def reverse = p.tasks.register('prepareTicks_' + name, Exec) {
+            dependsOn copy
+            workingDir gradle.rootProject.projectDir
+            commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+                p.file('minecraft-patches/features/0169-Avoid-a-full-tick-scan-for-a-single-due-chunk.patch')
+        }
+        def ready = reverse
+        if (name == 'original') {
+            ready = p.tasks.register('restoreOriginalTicks', Exec) {
+                dependsOn reverse
+                workingDir gradle.rootProject.projectDir
+                commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+                    p.file('minecraft-patches/features/0168-Skip-idle-tick-and-contact-work.patch')
+            }
+        }
+        variants[name] = p.tasks.register('compileTicks_' + name, JavaCompile) {
+            dependsOn p.tasks.named('classes'), ready
+            source gradle.rootProject.file(dir)
+            classpath = p.sourceSets.main.output + p.sourceSets.main.compileClasspath
+            destinationDirectory = gradle.rootProject.layout.buildDirectory.dir('tick-benchmark/classes-' + name)
+            options.encoding = 'UTF-8'
+            options.compilerArgs.add('-proc:none')
+        }
+    }
+    def previous = null
+    ['original1', 'previous1', 'patched1', 'previous2', 'patched2', 'original2',
+        'patched3', 'original3', 'previous3'].each { variant ->
+        def lastTask = previous
+        def baseline = variants[variant.dropRight(1)]
+        previous = p.tasks.register('tickBench_' + variant, JavaExec) {
+            dependsOn p.tasks.named('testClasses'), variants.values()
+            if (lastTask != null) dependsOn lastTask
+            def runtime = p.sourceSets.test.runtimeClasspath
+            classpath = baseline == null ? runtime : p.files(baseline) + runtime
+            workingDir = p.layout.buildDirectory.get().asFile
+            mainClass = 'org.snowballmc.snowball.TickBenchmark'
+            jvmArgs '-Xms512m', '-Xmx512m', '--enable-native-access=ALL-UNNAMED'
+        }
+    }
+    p.tasks.register('tickBenchmark') { dependsOn previous }
+}

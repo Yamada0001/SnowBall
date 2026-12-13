@@ -33,10 +33,17 @@ public final class WorldTickPacing {
     }
 
     public @Nullable Double average(final long now, final long targetInterval) {
-        final TickData samples = this.samples;
-        if (samples == null || now - this.lastCompletion > WINDOW_NANOS) {
-            return null;
-        }
-        return samples.getTPSAverage(null, targetInterval);
+        final TickData samples = this.recentSamples(now);
+        return samples == null ? null : samples.getTPSAverage(null, targetInterval);
+    }
+
+    public @Nullable Double averageMspt(final long now, final long targetInterval) {
+        final TickData samples = this.recentSamples(now);
+        final var data = samples == null ? null : samples.getMSPTData(null, targetInterval);
+        return data == null ? null : data.avg();
+    }
+
+    private @Nullable TickData recentSamples(final long now) {
+        return now - this.lastCompletion > WINDOW_NANOS ? null : this.samples;
     }
 }
