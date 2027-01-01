@@ -23,14 +23,21 @@ public abstract class ChunkSectionEntityMovementTracker {
 
     public abstract void unregister();
 
-    public static void unregister(@NotNull List<? extends ChunkSectionEntityMovementTracker> trackers) {
+    public static void stopListening(ChunkSectionEntityMovementListener listener, @NotNull List<? extends ChunkSectionEntityMovementTracker> trackers) {
         for (ChunkSectionEntityMovementTracker tracker : trackers) {
+            tracker.listeners.remove(listener);
+        }
+    }
+
+    public static void unregister(@NotNull List<? extends ChunkSectionEntityMovementTracker> trackers, ChunkSectionEntityMovementListener listener) {
+        for (ChunkSectionEntityMovementTracker tracker : trackers) {
+            tracker.listeners.remove(listener);
             tracker.unregister();
         }
     }
 
     public boolean isUnchangedSince(long lastCheckedTime) {
-        return this.lastChangeTime <= lastCheckedTime;
+        return this.lastChangeTime < lastCheckedTime;
     }
 
     public static boolean isUnchangedSince(long lastCheckedTime, @NotNull List<? extends ChunkSectionEntityMovementTracker> trackers) {

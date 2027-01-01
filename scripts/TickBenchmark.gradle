@@ -3,7 +3,7 @@
 gradle.projectsEvaluated {
     def p = gradle.rootProject.project(':snowball-server')
     def variants = [:]
-    ['original', 'previous'].each { name ->
+    ['original', 'previous', 'single'].each { name ->
         def dir = 'build/tick-benchmark/' + name
         def copy = p.tasks.register('copyTicks_' + name, Sync) {
             from(p.file('src/minecraft/java')) {
@@ -18,12 +18,20 @@ gradle.projectsEvaluated {
             dependsOn copy
             workingDir gradle.rootProject.projectDir
             commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
-                p.file('minecraft-patches/features/0169-Avoid-a-full-tick-scan-for-a-single-due-chunk.patch')
+                p.file('minecraft-patches/features/0177-Cache-unchanged-paused-tick-queues.patch')
         }
         def ready = reverse
+        if (name != 'single') {
+            ready = p.tasks.register('restoreSingle_' + name, Exec) {
+                dependsOn reverse
+                workingDir gradle.rootProject.projectDir
+                commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+                    p.file('minecraft-patches/features/0169-Avoid-a-full-tick-scan-for-a-single-due-chunk.patch')
+            }
+        }
         if (name == 'original') {
             ready = p.tasks.register('restoreOriginalTicks', Exec) {
-                dependsOn reverse
+                dependsOn 'restoreSingle_original'
                 workingDir gradle.rootProject.projectDir
                 commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
                     p.file('minecraft-patches/features/0168-Skip-idle-tick-and-contact-work.patch')
@@ -32,6 +40,9 @@ gradle.projectsEvaluated {
         variants[name] = p.tasks.register('compileTicks_' + name, JavaCompile) {
             dependsOn p.tasks.named('classes'), ready
             source gradle.rootProject.file(dir)
+            outputs.doNotCacheIf('git apply modifies copied sources') { true }
+            outputs.upToDateWhen { false }
+            options.incremental = false
             classpath = p.sourceSets.main.output + p.sourceSets.main.compileClasspath
             destinationDirectory = gradle.rootProject.layout.buildDirectory.dir('tick-benchmark/classes-' + name)
             options.encoding = 'UTF-8'
@@ -39,8 +50,8 @@ gradle.projectsEvaluated {
         }
     }
     def previous = null
-    ['original1', 'previous1', 'patched1', 'previous2', 'patched2', 'original2',
-        'patched3', 'original3', 'previous3'].each { variant ->
+    ['original1', 'previous1', 'single1', 'patched1', 'previous2', 'patched2', 'single2', 'original2',
+        'patched3', 'original3', 'previous3', 'single3'].each { variant ->
         def lastTask = previous
         def baseline = variants[variant.dropRight(1)]
         previous = p.tasks.register('tickBench_' + variant, JavaExec) {

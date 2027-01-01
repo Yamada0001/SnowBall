@@ -29,7 +29,7 @@ import org.snowballmc.snowball.lithium.common.block.entity.inventory_change_trac
 import org.snowballmc.snowball.lithium.common.util.change_tracking.ChangeSubscriber;
 
 public class LithiumStackList extends NonNullList<ItemStack> implements LithiumDefaultedList, ChangeSubscriber.CountChangeSubscriber<ItemStack> {
-    final int maxCountPerStack;
+    int maxCountPerStack;
 
     protected int cachedSignalStrength;
     private ComparatorUpdatePattern cachedComparatorUpdatePattern;
@@ -39,6 +39,7 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     private long modCount;
     private int occupiedSlots;
     private int fullSlots;
+    private boolean fullSlotsDirty;
 
     LithiumDoubleStackList parent; //only used for double chests
 
@@ -81,7 +82,20 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
         return this.modCount;
     }
 
+    // Leaf #1050: only discount the removal and restoration, never unrelated mutations.
+    public void rollbackFailedPull(int slot) {
+        this.modCount -= 2;
+    }
+
+    public void setMaxCountPerStack(int maxCountPerStack) {
+        if (this.maxCountPerStack != maxCountPerStack) {
+            this.maxCountPerStack = maxCountPerStack;
+            this.changed();
+        }
+    }
+
     public void changedALot() {
+        this.fullSlotsDirty = false;
         this.changed();
 
         //fix the slot mapping of all stacks in the inventory
@@ -115,6 +129,7 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
      */
     public void changed() {
         this.cachedSignalStrength = -1;
+        if (this.parent != null) this.parent.cachedSignalStrength = -1;
         this.cachedComparatorUpdatePattern = null;
         this.modCount++;
 
@@ -256,6 +271,15 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     }
 
     public int getFullSlots() {
+        if (this.fullSlotsDirty) {
+            int full = 0;
+            for (int i = 0, size = this.size(); i < size; i++) {
+                ItemStack stack = this.get(i);
+                if (!stack.isEmpty() && stack.getCount() >= stack.getMaxStackSize()) full++;
+            }
+            this.fullSlots = full;
+            this.fullSlotsDirty = false;
+        }
         return this.fullSlots;
     }
 
@@ -280,7 +304,9 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
 
     @Override
     public void lithium$notify(@Nullable ItemStack publisher, int subscriberData) {
-        //Item component changes: LithiumStackList does not care about this
+        // Component notifications precede the new stack limit. Recount lazily.
+        this.fullSlotsDirty = true;
+        this.changed();
     }
 
     @Override

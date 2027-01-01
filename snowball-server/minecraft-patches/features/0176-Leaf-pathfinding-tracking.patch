@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowballMC <noreply@snowballmc.org>
+Date: Fri, 1 Jan 2027 08:00:00 +0800
+Subject: [PATCH] Allow hiding to time out and skip stale entity trackers
+
+Adapted from Leaf 92e54b9a (#943, MC-157589) and 0edc7f3b (#949).
+Original patch by HaHaWTH <102713261+HaHaWTH@users.noreply.github.com>
+License: GPL-3.0-only (https://www.gnu.org/licenses/gpl-3.0.html)
+
+Tracking is synchronous here, but player tracking callbacks can remove or
+transfer entities while ChunkMap is iterating its copy-on-write list.
+
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1109,13 +1109,19 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerProvider, GeneratingChunkMap {
+             for (int i = 0, len = trackerEntities.size(); i < len; ++i) {
+                 final Entity entity = trackerEntitiesRaw[i];
+                 final ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)entity).moonrise$getTrackedEntity();
+-                if (tracker == null) {
++                // Snowball start - Leaf - Ignore stale trackers during transfers and tracking callbacks
++                if (tracker == null || entity.level() != this.level) {
+                     continue;
+                 }
+-                ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$tick(((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkData().nearbyPlayers);
+-                if (((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerTrackedEntity)tracker).moonrise$hasPlayers()
+-                    || ((ca.spottedleaf.moonrise.patches.chunk_system.entity.ChunkSystemEntity)entity).moonrise$getChunkStatus().isOrAfter(FullChunkStatus.ENTITY_TICKING)) {
++                final var chunkData = entity.moonrise$getChunkData();
++                tracker.moonrise$tick(chunkData == null ? null : chunkData.nearbyPlayers);
++                if (entity.moonrise$getTrackedEntity() != tracker || entity.level() != this.level) {
++                    continue;
++                }
++                final FullChunkStatus status = entity.moonrise$getChunkStatus();
++                if (tracker.moonrise$hasPlayers() || (status != null && status.isOrAfter(FullChunkStatus.ENTITY_TICKING))) {
++                    // Snowball end - Leaf - Ignore stale trackers during transfers and tracking callbacks
+                     tracker.serverEntity.sendChanges();
+                 }
+             }
+         } finally {
+diff --git a/net/minecraft/world/entity/ai/behavior/SetHiddenState.java b/net/minecraft/world/entity/ai/behavior/SetHiddenState.java
+--- a/net/minecraft/world/entity/ai/behavior/SetHiddenState.java
++++ b/net/minecraft/world/entity/ai/behavior/SetHiddenState.java
+@@ -13,12 +13,16 @@ public class SetHiddenState {
+         int stayHiddenTicks = seconds * 20;
+         MutableInt ticksHidden = new MutableInt(0);
+         return BehaviorBuilder.create(
+-            i -> i.group(i.present(MemoryModuleType.HIDING_PLACE), i.present(MemoryModuleType.HEARD_BELL_TIME))
++            i -> i.group(i.registered(MemoryModuleType.HIDING_PLACE), i.present(MemoryModuleType.HEARD_BELL_TIME)) // Leaf - Fix MC-157589
+                 .apply(i, (hidingPlace, heardBellTime) -> (level, body, timestamp) -> {
+                     long timeTriggered = i.<Long>get(heardBellTime);
+                     boolean timedOutTryingToHide = timeTriggered + HIDE_TIMEOUT <= timestamp;
+                     if (ticksHidden.intValue() <= stayHiddenTicks && !timedOutTryingToHide) {
+-                        BlockPos hidePos = i.get(hidingPlace).pos();
++                        final var place = i.tryGet(hidingPlace);
++                        if (place.isEmpty()) {
++                            return false; // Leaf - Keep trying until the bell times out even without a hiding place
++                        }
++                        BlockPos hidePos = place.get().pos();
+                         if (hidePos.closerThan(body.blockPosition(), closeEnoughDist)) {
+                             ticksHidden.increment();
+                         }

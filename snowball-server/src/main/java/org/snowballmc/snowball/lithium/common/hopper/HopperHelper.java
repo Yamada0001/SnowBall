@@ -25,7 +25,6 @@ import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
@@ -147,21 +146,16 @@ public class HopperHelper {
         return blockInventory;
     }
 
-    public static void updateHopperOnUpdateSuppression(Level level, BlockPos pos, int flags, LevelChunk worldChunk, boolean stateChange) {
-        if ((flags & Block.UPDATE_NEIGHBORS) == 0 && stateChange) {
-            //No block updates were sent. We need to update nearby hoppers to avoid outdated inventory caches being used
-
-            //Small performance improvement when getting block entities within the same chunk.
-            Map<BlockPos, BlockEntity> blockEntities = WorldHelper.areNeighborsWithinSameChunk(pos) ? worldChunk.getBlockEntities() : null;
-            if (blockEntities == null || !blockEntities.isEmpty()) {
-                for (Direction direction : DirectionConstants.ALL) {
-                    BlockPos offsetPos = pos.relative(direction);
-                    //Directly get the block entity instead of getting the block state first. Maybe that is faster, maybe not.
-                    BlockEntity hopper = blockEntities != null ? blockEntities.get(offsetPos) : level.lithium$getLoadedExistingBlockEntity(offsetPos);
-                    if (hopper instanceof HopperBlockEntity hopperBlockEntity) {
-                        hopperBlockEntity.lithium$invalidateCacheOnNeighborUpdate(direction == Direction.DOWN);
-                    }
-                }
+    public static void updateHopperOnUpdateSuppression(Level level, BlockPos pos, LevelChunk worldChunk, boolean inventoryChange) {
+        Map<BlockPos, BlockEntity> blockEntities = WorldHelper.areNeighborsWithinSameChunk(pos) ? worldChunk.getBlockEntities() : null;
+        if (blockEntities != null && blockEntities.isEmpty()) return;
+        for (Direction direction : DirectionConstants.ALL) {
+            // Paper only checks occlusion on the output side.
+            if (!inventoryChange && direction == Direction.DOWN) continue;
+            BlockPos offsetPos = pos.relative(direction);
+            BlockEntity hopper = blockEntities != null ? blockEntities.get(offsetPos) : level.lithium$getLoadedExistingBlockEntity(offsetPos);
+            if (hopper instanceof HopperBlockEntity hopperBlockEntity) {
+                hopperBlockEntity.lithium$invalidateCacheOnNeighborUpdate(direction.getOpposite());
             }
         }
     }

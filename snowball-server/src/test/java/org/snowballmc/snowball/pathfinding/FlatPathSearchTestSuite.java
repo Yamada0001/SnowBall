@@ -76,6 +76,27 @@ class FlatPathSearchTest {
     }
 
     @Test
+    void overlappingSearchesKeepTerrainAndResultsPrivate() throws Exception {
+        final boolean[] terrain = ground();
+        final var direct = new FlatPathSearch.Input(terrain, 4, 0, 0, 16, 256);
+        terrain[index(1, 0)] = false;
+        final var detour = new FlatPathSearch.Input(terrain, 4, 0, 0, 16, 256);
+        final var directSteps = FlatPathSearch.search(direct).steps();
+        final var detourSteps = FlatPathSearch.search(detour).steps();
+        assertTrue(detourSteps.length > directSteps.length);
+        final var tasks = new PathSearchExecutor.SearchTask[64];
+        try (final PathSearchExecutor executor = new PathSearchExecutor()) {
+            for (int i = 0; i < tasks.length; i++) {
+                tasks[i] = executor.submit(i % 2 == 0 ? direct : detour, 2, 60, tasks.length, false);
+            }
+            for (int i = 0; i < tasks.length; i++) {
+                final var result = tasks[i].get(5, TimeUnit.SECONDS);
+                assertArrayEquals(i % 2 == 0 ? directSteps : detourSteps, result.steps());
+            }
+        }
+    }
+
+    @Test
     void runningSearchUsesAWorkerAndShutdownDisallowsAnotherSubmission() throws Exception {
         final var input = new FlatPathSearch.Input(ground(), 4, 0, 0, 16, 256);
         final var task = new FutureTask<Thread>(Thread::currentThread);

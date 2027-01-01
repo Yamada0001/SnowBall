@@ -57,6 +57,24 @@ public final class TickBenchmark {
             sparse.tick(i, 65536, (pos, type) -> fired++);
         });
         if (fired != (WARMUP + ROUNDS) * 4000 || sparse.count() != 4096) throw new AssertionError("Sparse tick count");
+        // Two loaded, non-ticking chunks must be retried, without running the other chunks early.
+        for (int size : new int[] {64, 4096, 16384}) {
+            boolean[] ready = {false};
+            LevelTicks<String> paused = new LevelTicks<>(key -> ready[0]);
+            for (int i = 0; i < size; ++i) {
+                paused.addContainer(new ChunkPos(i, 0), new LevelChunkTicks<>());
+                paused.schedule(new ScheduledTick<>("paused", new BlockPos(i * 16, 0, 0), i < 2 ? 0 : 1_000_000, i));
+            }
+            fired = 0;
+            measure("blocked/2-of-" + size, Math.max(500, 2000000 / size), i -> {
+                paused.tick(i, 65536, (pos, type) -> fired++);
+                sink = paused;
+            });
+            if (fired != 0) throw new AssertionError("Paused chunk ticked early");
+            ready[0] = true;
+            paused.tick(999999, 65536, (pos, type) -> fired++);
+            if (fired != 2 || paused.count() != size - 2) throw new AssertionError("Missed wake-up");
+        }
         var collector = new InsideBlockEffectApplier.StepBasedCollector();
         measure("empty-contact", 300000, i -> {
             collector.advanceStep(i, BlockPos.ZERO);

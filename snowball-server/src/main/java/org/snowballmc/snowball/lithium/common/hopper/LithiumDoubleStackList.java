@@ -61,6 +61,12 @@ public class LithiumDoubleStackList extends LithiumStackList {
     }
 
     @Override
+    public void rollbackFailedPull(int slot) {
+        if (slot < this.first.size()) this.first.rollbackFailedPull(slot);
+        else this.second.rollbackFailedPull(slot - this.first.size());
+    }
+
+    @Override
     public void changedALot() {
         throw new UnsupportedOperationException("Call changed() on the inventory half only!");
     }
@@ -104,6 +110,7 @@ public class LithiumDoubleStackList extends LithiumStackList {
         }
         int cachedSignalStrength = this.cachedSignalStrength;
         if (cachedSignalStrength == -1 || this.getModCount() != this.signalStrengthChangeCount) {
+            this.maxCountPerStack = inventory.getMaxStackSize();
             cachedSignalStrength = this.calculateSignalStrength(Integer.MAX_VALUE);
             this.signalStrengthChangeCount = this.getModCount();
             this.cachedSignalStrength = cachedSignalStrength;

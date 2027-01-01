@@ -37,6 +37,8 @@ public interface InventoryChangeEmitter {
 
     void lithium$forwardContentChangeOnce(InventoryChangeListener inventoryChangeListener, LithiumStackList stackList, InventoryChangeTracker thisTracker);
 
+    void lithium$stopForwardingContentChanges(InventoryChangeListener listener);
+
     void lithium$forwardMajorInventoryChanges(InventoryChangeListener inventoryChangeListener);
 
     void lithium$stopForwardingMajorInventoryChanges(InventoryChangeListener inventoryChangeListener);

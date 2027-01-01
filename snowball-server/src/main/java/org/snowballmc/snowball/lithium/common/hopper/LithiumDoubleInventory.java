@@ -50,7 +50,8 @@ public class LithiumDoubleInventory extends CompoundContainer implements Lithium
     public static LithiumDoubleInventory getLithiumInventory(CompoundContainer doubleInventory) {
         Container vanillaFirst = doubleInventory.container1;
         Container vanillaSecond = doubleInventory.container2;
-        if (vanillaFirst != vanillaSecond && vanillaFirst instanceof LithiumInventory first && vanillaSecond instanceof LithiumInventory second) {
+        if (vanillaFirst != vanillaSecond && vanillaFirst instanceof LithiumInventory first && vanillaSecond instanceof LithiumInventory second
+            && first instanceof InventoryChangeTracker && second instanceof InventoryChangeTracker) {
             LithiumDoubleInventory newDoubleInventory = new LithiumDoubleInventory(first, second);
             LithiumDoubleStackList doubleStackList = LithiumDoubleStackList.getOrCreate(
                 newDoubleInventory,
@@ -106,10 +107,12 @@ public class LithiumDoubleInventory extends CompoundContainer implements Lithium
             this.inventoryChangeListeners.clear();
         }
 
-        LithiumStackList lithiumStackList = InventoryHelper.getLithiumStackListOrNull(this);
-        if (lithiumStackList != null) {
-            lithiumStackList.removeInventoryModificationCallback(this);
-        }
+        this.stopListeningToHalves();
+    }
+
+    private void stopListeningToHalves() {
+        ((InventoryChangeTracker) this.first).lithium$stopForwardingContentChanges(this);
+        ((InventoryChangeTracker) this.second).lithium$stopForwardingContentChanges(this);
     }
 
     @Override
@@ -125,7 +128,9 @@ public class LithiumDoubleInventory extends CompoundContainer implements Lithium
         if (this.inventoryChangeListeners == null) {
             this.inventoryChangeListeners = new ReferenceOpenHashSet<>(1);
         }
-        stackList.setInventoryModificationCallback(thisTracker);
+        // Register through the halves so comparator placement also reaches sleeping hoppers.
+        ((InventoryChangeTracker) this.first).listenForContentChangesOnce(InventoryHelper.getLithiumStackList(this.first), this);
+        ((InventoryChangeTracker) this.second).listenForContentChangesOnce(InventoryHelper.getLithiumStackList(this.second), this);
         this.inventoryChangeListeners.add(inventoryChangeListener);
 
     }
@@ -134,11 +139,19 @@ public class LithiumDoubleInventory extends CompoundContainer implements Lithium
     public void lithium$forwardMajorInventoryChanges(InventoryChangeListener inventoryChangeListener) {
         if (this.inventoryHandlingTypeListeners == null) {
             this.inventoryHandlingTypeListeners = new ReferenceOpenHashSet<>(1);
-
+        }
+        if (this.inventoryHandlingTypeListeners.isEmpty()) {
             ((InventoryChangeTracker) this.first).listenForMajorInventoryChanges(this);
             ((InventoryChangeTracker) this.second).listenForMajorInventoryChanges(this);
         }
         this.inventoryHandlingTypeListeners.add(inventoryChangeListener);
+    }
+
+    @Override
+    public void lithium$stopForwardingContentChanges(InventoryChangeListener listener) {
+        if (this.inventoryChangeListeners != null && this.inventoryChangeListeners.remove(listener) && this.inventoryChangeListeners.isEmpty()) {
+            this.stopListeningToHalves();
+        }
     }
 
     @Override

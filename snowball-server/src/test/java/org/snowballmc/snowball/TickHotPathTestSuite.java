@@ -52,6 +52,56 @@ class TickHotPathTest {
     }
 
     @Test
+    void pausedQueuesRecheckOnceAndKeepPriorityOnWake() {
+        List<Long> checks = new ArrayList<>();
+        AtomicBoolean ready = new AtomicBoolean();
+        LevelTicks<String> ticks = new LevelTicks<>(key -> {
+            checks.add(key);
+            return ready.get();
+        });
+        for (int i = 0; i < 32; ++i) {
+            ticks.addContainer(new ChunkPos(i, 0), new LevelChunkTicks<>());
+            ticks.schedule(new ScheduledTick<>("t" + i, new BlockPos(i * 16, 0, 0), i < 2 ? 5 : 15,
+                i == 1 ? TickPriority.HIGH : TickPriority.NORMAL, i));
+        }
+        ticks.tick(5, 1, (p, type) -> events.add(type));
+        List<Long> order = List.copyOf(checks);
+        assertEquals(2, order.size());
+        checks.clear();
+        ticks.tick(8, 1, (p, type) -> events.add(type));
+        assertEquals(order, checks);
+        checks.clear();
+        ready.set(true);
+        ticks.tick(9, 1, (p, type) -> events.add(type));
+        assertEquals(order, checks);
+        assertEquals(List.of("t1"), events);
+        ticks.tick(10, 1, (p, type) -> events.add(type));
+        assertEquals(List.of("t1", "t0"), events);
+        ticks.tick(15, 32, (p, type) -> events.add(type));
+        assertEquals(32, events.size());
+    }
+
+    @Test
+    void pausedQueuesRespectRemovalsClockRewindsAndNewDeadlines() {
+        AtomicBoolean ready = new AtomicBoolean();
+        LevelTicks<String> ticks = new LevelTicks<>(key -> ready.get());
+        for (int i = 0; i < 4; ++i) {
+            ticks.addContainer(new ChunkPos(i, 0), new LevelChunkTicks<>());
+            ticks.schedule(new ScheduledTick<>("t" + i, new BlockPos(i * 16, 0, 0), 4 + i, i));
+        }
+        ticks.tick(6, 8, (p, type) -> events.add(type));
+        ticks.tick(5, 8, (p, type) -> events.add(type));
+        ticks.removeContainer(new ChunkPos(0, 0));
+        ticks.clearArea(new BoundingBox(new BlockPos(16, 0, 0)));
+        ticks.schedule(new ScheduledTick<>("new", new BlockPos(48, 1, 0), 5, 9));
+        ready.set(true);
+        ticks.tick(5, 8, (p, type) -> events.add(type));
+        assertEquals(List.of("new"), events);
+        ticks.tick(7, 8, (p, type) -> events.add(type));
+        assertEquals(List.of("new", "t2", "t3"), events);
+    }
+
+    @Test
     void retryPausedChunkAndBudgetOverflowWithoutReordering() {
         AtomicBoolean ready = new AtomicBoolean();
         LevelTicks<String> ticks = new LevelTicks<>(key -> ready.get());
