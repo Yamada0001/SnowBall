@@ -20,6 +20,33 @@ Windows 可以将 `./gradlew` 换成 `gradlew.bat`，最后一条命令在 Git B
 
 升级前请备份服务端。原有的 `config/leaves.yml` 和 `config/SnowBall.yml` 都应保留；`/leaves` 命令仍然可用。若旧服务端只识别旧格式的发布文件名，第一次升级到 SnowBall 需要手动换包。
 
+### 开启 SIMD 地图颜色转换（可选）
+
+使用包含 `jdk.incubator.vector` 的 JDK 25，将 `--add-modules=jdk.incubator.vector` 放在 `-jar` **之前**，并将示例 JAR 文件名替换为实际文件名：
+
+```bash
+java --add-modules=jdk.incubator.vector -jar SnowBall-26.3-278-WorldTick.jar --nogui
+```
+
+启动时出现 `WARNING: Using incubator modules: jdk.incubator.vector` 是正常提示。该选项加速 `MapPalette.imageToBytes` 的批量颜色匹配，与世界并行开关无关。省略参数时使用标量路径；插件提供的地图颜色缓存优先。可用 `java --list-modules` 检查当前 JDK 是否包含该模块。
+
+### 活跃世界整轮并行（实验性，默认关闭）
+
+**升级注意**：`active-worlds: true` 现在会让世界线程执行游戏主体，不再只是上一版的准备及回收阶段。升级前先关闭这个选项；在存档副本上验证插件、传送、保存和关服重启后再启用。合并以下设置到 `config/Experimental-SB.yml` 的现有 `async` 节点，不要重复创建同名节点，保存后重启。
+
+```yaml
+async:
+  auto-thread-allocation: false
+  parallel-world-ticking:
+    enable: true
+    active-worlds: true
+    thread-count: 4
+    disable-hard-throw: false
+    disable-world-time-packet-reuse: false
+```
+
+至少需要两个工作线程。同步插件事件和受保护的跨世界操作会暂停同批世界并交给服务端主线程，频繁交接可能降低性能。关闭 `active-worlds` 并重启可退回保守模式；这与 SIMD 参数互相独立。
+
 ## 插件开发
 
 Gradle 模块为 `snowball-api` 和 `snowball-server`。只使用 Bukkit 或 Paper API 的插件无需修改导入；使用旧扩展 API 的插件要把导入更新为 `org.snowballmc.snowball` 并重新编译，旧插件二进制不会自动映射到新包名。

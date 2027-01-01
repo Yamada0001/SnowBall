@@ -1,0 +1,494 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:50:00 +0800
+Subject: [PATCH] Run synchronous callbacks on the coordinator
+
+Adapt OpenUniverseSpigot 6eb7d87 world ticking to Paper 26.3 ownership.
+
+diff --git a/src/main/java/io/papermc/paper/adventure/ChatProcessor.java b/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
+index 60be1a48c..debf1808d 100644
+--- a/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
++++ b/src/main/java/io/papermc/paper/adventure/ChatProcessor.java
+@@ -360,7 +360,9 @@ public final class ChatProcessor {
+     }
+ 
+     private void queueIfAsyncOrRunImmediately(final Waitable<Void> waitable) {
+-        if (this.async) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(waitable);
++        } else if (this.async) {
+             this.server.processQueue.add(waitable);
+         } else {
+             waitable.run();
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+index bb0c9dc91..d8496ed5c 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperEventManager.java
+@@ -23,6 +23,7 @@ import org.bukkit.plugin.IllegalPluginAccessException;
+ import org.bukkit.plugin.Plugin;
+ import org.bukkit.plugin.RegisteredListener;
+ import org.jetbrains.annotations.NotNull;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ class PaperEventManager {
+ 
+@@ -34,6 +35,11 @@ class PaperEventManager {
+ 
+     // SimplePluginManager
+     public void callEvent(@NotNull Event event) {
++        // SnowBall - hand off before touching handlers. Keep the original event so cancellation and edits reach its caller.
++        if (!event.isAsynchronous() && AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.callEvent(event));
++            return;
++        }
+         if (event.isAsynchronous() && this.server.isPrimaryThread()) {
+             throw new IllegalStateException(event.getEventName() + " may only be triggered asynchronously.");
+         } else if (!event.isAsynchronous() && !this.server.isPrimaryThread() && !this.server.isStopping()) {
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginManagerImpl.java b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginManagerImpl.java
+index a40398e68..12898eb1b 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginManagerImpl.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginManagerImpl.java
+@@ -23,6 +23,7 @@ import org.bukkit.plugin.SimplePluginManager;
+ import org.bukkit.plugin.UnknownDependencyException;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ import java.io.File;
+ import java.util.List;
+@@ -94,23 +95,42 @@ public class PaperPluginManagerImpl implements PluginManager, DependencyContext
+ 
+     @Override
+     public void disablePlugins() {
++        // SnowBall - lifecycle events derive their async flag at construction under the instance manager lock.
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(this::disablePlugins);
++            return;
++        }
+         this.instanceManager.disablePlugins();
+     }
+ 
+     @Override
+-    public synchronized void clearPlugins() {
+-        this.instanceManager.clearPlugins();
+-        this.permissionManager.clearPermissions();
+-        this.paperEventManager.clearEvents();
++    public void clearPlugins() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(this::clearPlugins);
++            return;
++        }
++        synchronized (this) {
++            this.instanceManager.clearPlugins();
++            this.permissionManager.clearPermissions();
++            this.paperEventManager.clearEvents();
++        }
+     }
+ 
+     @Override
+     public void enablePlugin(@NotNull Plugin plugin) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.enablePlugin(plugin));
++            return;
++        }
+         this.instanceManager.enablePlugin(plugin);
+     }
+ 
+     @Override
+     public void disablePlugin(@NotNull Plugin plugin) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.disablePlugin(plugin));
++            return;
++        }
+         this.instanceManager.disablePlugin(plugin);
+     }
+ 
+diff --git a/src/main/java/io/papermc/paper/util/MCUtil.java b/src/main/java/io/papermc/paper/util/MCUtil.java
+index 2d41914a6..cda66d277 100644
+--- a/src/main/java/io/papermc/paper/util/MCUtil.java
++++ b/src/main/java/io/papermc/paper/util/MCUtil.java
+@@ -125,6 +125,10 @@ public final class MCUtil {
+      * Ensures the target code is running on the main thread.
+      */
+     public static void ensureMain(String reason, Runnable run) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(run);
++            return;
++        }
+         if (!isMainThread()) {
+             if (reason != null) {
+                 MinecraftServer.LOGGER.warn("Asynchronous " + reason + "!", new IllegalStateException());
+@@ -143,6 +147,9 @@ public final class MCUtil {
+      * Ensures the target code is running on the main thread.
+      */
+     public static <T> T ensureMain(String reason, Supplier<T> run) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            return org.snowballmc.snowball.experimental.world.AsyncWorldTicker.call(run);
++        }
+         if (!isMainThread()) {
+             if (reason != null) {
+                 MinecraftServer.LOGGER.warn("Asynchronous " + reason + "! Blocking thread until it returns ", new IllegalStateException());
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index f31a67a13..f26db7e0d 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -239,6 +239,7 @@ import org.bukkit.util.permissions.DefaultPermissions;
+ import org.jetbrains.annotations.ApiStatus;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import org.yaml.snakeyaml.LoaderOptions;
+ import org.yaml.snakeyaml.Yaml;
+ import org.yaml.snakeyaml.constructor.SafeConstructor;
+@@ -1153,10 +1154,16 @@ public final class CraftServer implements Server {
+         return "CraftServer{" + "serverName=" + this.serverName + ",serverVersion=" + this.serverVersion + ",minecraftVersion=" + this.console.getServerVersion() + '}';
+     }
+ 
++    // SnowBall - even a coordinator callback must not invalidate the world snapshot while owners are parked.
++    private static void snowball$checkWorldMutation() {
++        Preconditions.checkState(!AsyncWorldTicker.inFullRound(),
++            "Cannot create or unload a world during a parallel world tick");
++    }
++
+     @Override
+     public World createWorld(WorldCreator creator) {
++        snowball$checkWorldMutation();
+         Preconditions.checkState(this.console.getAllLevels().iterator().hasNext(), "Cannot create additional worlds on STARTUP");
+-        //Preconditions.checkState(!this.console.isIteratingOverLevels, "Cannot create a world while worlds are being ticked"); // Paper - Cat - Temp disable. We'll see how this goes.
+         Preconditions.checkArgument(creator != null, "WorldCreator cannot be null");
+ 
+         String name = creator.name();
+@@ -1307,12 +1314,13 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public boolean unloadWorld(String name, boolean save) {
++        snowball$checkWorldMutation();
+         return this.unloadWorld(this.getWorld(name), save);
+     }
+ 
+     @Override
+     public boolean unloadWorld(World world, boolean save) {
+-        //Preconditions.checkState(!this.console.isIteratingOverLevels, "Cannot unload a world while worlds are being ticked"); // Paper - Cat - Temp disable. We'll see how this goes.
++        snowball$checkWorldMutation();
+         if (world == null) {
+             return false;
+         }
+@@ -1909,6 +1917,11 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public int broadcast(net.kyori.adventure.text.Component message, String permission) {
++        // SnowBall - resolve recipients and construct the thread-sensitive event on the coordinator.
++        if (AsyncWorldTicker.isFullWorker()) {
++            final net.kyori.adventure.text.Component original = message;
++            return AsyncWorldTicker.call(() -> this.broadcast(original, permission));
++        }
+         Set<CommandSender> recipients = new HashSet<>();
+         for (Permissible permissible : this.getPluginManager().getPermissionSubscriptions(permission)) {
+             if (permissible instanceof CommandSender && !(permissible instanceof org.bukkit.command.BlockCommandSender) && permissible.hasPermission(permission)) { // Paper - Don't broadcast messages to command blocks
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+index 8e5732c73..9dced582f 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
+@@ -1025,6 +1025,9 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public Collection<Entity> getNearbyEntities(BoundingBox boundingBox, Predicate<? super Entity> filter) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            return org.snowballmc.snowball.experimental.world.AsyncWorldTicker.call(() -> this.getNearbyEntities(boundingBox, filter));
++        }
+         org.spigotmc.AsyncCatcher.catchOp("getNearbyEntities"); // Spigot
+         Preconditions.checkArgument(boundingBox != null, "BoundingBox cannot be null");
+ 
+@@ -1615,7 +1618,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void playSound(Location loc, Sound sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         if (loc == null || sound == null || category == null) return;
+ 
+         double x = loc.getX();
+@@ -1627,7 +1630,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void playSound(Location loc, String sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         if (loc == null || sound == null || category == null) return;
+ 
+         double x = loc.getX();
+@@ -1650,7 +1653,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void playSound(Entity entity, Sound sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         if (!(entity instanceof CraftEntity craftEntity) || entity.getWorld() != this || sound == null || category == null) return;
+ 
+         ClientboundSoundEntityPacket packet = new ClientboundSoundEntityPacket(CraftSound.bukkitToMinecraftHolder(sound), net.minecraft.sounds.SoundSource.valueOf(category.name()), craftEntity.getHandle(), volume, pitch, seed);
+@@ -1662,7 +1665,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     // Paper start - Adventure
+     @Override
+     public void playSound(final net.kyori.adventure.sound.Sound sound) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         final long seed = sound.seed().orElseGet(this.world.getRandom()::nextLong);
+         for (ServerPlayer player : this.getHandle().realPlayers()) { // Leaves - skip
+             player.connection.send(io.papermc.paper.adventure.PaperAdventure.asSoundPacket(sound, player.getX(), player.getY(), player.getZ(), seed, null));
+@@ -1671,7 +1674,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void playSound(Entity entity, String sound, org.bukkit.SoundCategory category, float volume, float pitch, long seed) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         if (!(entity instanceof CraftEntity craftEntity) || entity.getWorld() != this || sound == null || category == null) return;
+ 
+         ClientboundSoundEntityPacket packet = new ClientboundSoundEntityPacket(Holder.direct(SoundEvent.createVariableRangeEvent(Identifier.parse(sound))), net.minecraft.sounds.SoundSource.valueOf(category.name()), craftEntity.getHandle(), volume, pitch, seed);
+@@ -1683,13 +1686,13 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+ 
+     @Override
+     public void playSound(final net.kyori.adventure.sound.Sound sound, final double x, final double y, final double z) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         io.papermc.paper.adventure.PaperAdventure.asSoundPacket(sound, x, y, z, sound.seed().orElseGet(this.world.getRandom()::nextLong), this.playSound0(x, y, z));
+     }
+ 
+     @Override
+     public void playSound(final net.kyori.adventure.sound.Sound sound, final net.kyori.adventure.sound.Sound.Emitter emitter) {
+-        org.spigotmc.AsyncCatcher.catchOp("play sound"); // Paper
++        org.spigotmc.AsyncCatcher.catchOp(this.getHandle(), "play sound"); // Paper
+         final long seed = sound.seed().orElseGet(this.getHandle().getRandom()::nextLong);
+         if (emitter == net.kyori.adventure.sound.Sound.Emitter.self()) {
+             for (ServerPlayer player : this.getHandle().realPlayers()) { // Leaves - skip
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+index ff446f244..f765ff46a 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
+@@ -94,6 +94,7 @@ import org.bukkit.util.Vector;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ import static io.papermc.paper.util.BoundChecker.requireNonNegative;
+ 
+@@ -314,6 +315,9 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public boolean teleport(Location location, TeleportCause cause, TeleportFlag... flags) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleport(location, cause, flags));
++        }
+         Preconditions.checkArgument(location != null, "location cannot be null");
+         Preconditions.checkArgument(location.getWorld() != null, "Target world cannot be null");
+         Preconditions.checkState(!this.entity.generation, "Cannot teleport entity to an other world during world generation");
+@@ -371,11 +375,17 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public boolean teleport(org.bukkit.entity.Entity destination) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleport(destination));
++        }
+         return this.teleport(destination.getLocation());
+     }
+ 
+     @Override
+     public boolean teleport(org.bukkit.entity.Entity destination, TeleportCause cause) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleport(destination, cause));
++        }
+         return this.teleport(destination.getLocation(), cause);
+     }
+ 
+@@ -1099,6 +1109,9 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public org.bukkit.entity.Entity copy(Location location) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.copy(location));
++        }
+         Preconditions.checkArgument(location.getWorld() != null, "Location has no world");
+ 
+         Entity copy = this.copy(((CraftWorld) location.getWorld()).getHandle());
+@@ -1199,6 +1212,9 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+     // Paper start - more teleport API / async chunk API
+     @Override
+     public CompletableFuture<Boolean> teleportAsync(final Location location, final TeleportCause cause, final TeleportFlag... teleportFlags) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleportAsync(location, cause, teleportFlags));
++        }
+         Preconditions.checkArgument(location != null, "location cannot be null");
+         Preconditions.checkArgument(location.getWorld() != null, "Target world cannot be null");
+         Preconditions.checkState(!this.entity.generation, "Cannot teleport entity to an other world during world generation");
+@@ -1312,6 +1328,9 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+ 
+     @Override
+     public boolean spawnAt(Location location, CreatureSpawnEvent.SpawnReason reason) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.spawnAt(location, reason));
++        }
+         Preconditions.checkNotNull(location, "location cannot be null");
+         Preconditions.checkNotNull(reason, "reason cannot be null");
+         this.entity.setLevel(((CraftWorld) location.getWorld()).getHandle());
+diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+index c46ae5f0c..96a2cf384 100644
+--- a/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
++++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftPlayer.java
+@@ -226,6 +226,7 @@ import org.bukkit.potion.PotionEffectType;
+ import org.bukkit.scoreboard.Scoreboard;
+ import org.jspecify.annotations.NonNull;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ @DelegateDeserialization(CraftOfflinePlayer.class)
+ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessageBridgeImpl {
+@@ -1377,6 +1378,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public Location getRespawnLocation(final boolean loadLocationAndValidate) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getRespawnLocation(loadLocationAndValidate));
++        }
+         final ServerPlayer.RespawnConfig respawnConfig = this.getHandle().getRespawnConfig();
+         if (respawnConfig == null) return null;
+         final LevelData.RespawnData respawnData = respawnConfig.respawnData();
+@@ -1395,6 +1399,10 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public void setRespawnLocation(Location location, boolean override) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setRespawnLocation(location, override));
++            return;
++        }
+         if (location == null) {
+             this.getHandle().setRespawnPosition(null, false, PlayerSetSpawnEvent.Cause.PLUGIN);
+         } else {
+@@ -1416,6 +1424,9 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public Collection<EnderPearl> getEnderPearls() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getEnderPearls());
++        }
+         return this.getHandle().getEnderPearls().stream().map((e) -> (EnderPearl) e.getBukkitEntity()).collect(Collectors.toList());
+     }
+ 
+@@ -2034,6 +2045,10 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+     }
+ 
+     private void refreshPlayer() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.refreshPlayer());
++            return;
++        }
+         ServerPlayer handle = this.getHandle();
+ 
+         ServerGamePacketListenerImpl connection = handle.connection;
+@@ -2654,12 +2669,19 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+     @Override
+     public org.bukkit.entity.Entity getSpectatorTarget() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getSpectatorTarget());
++        }
+         Entity followed = this.getHandle().getCamera();
+         return followed == this.getHandle() ? null : followed.getBukkitEntity();
+     }
+ 
+     @Override
+     public void setSpectatorTarget(org.bukkit.entity.Entity entity) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setSpectatorTarget(entity));
++            return;
++        }
+         Preconditions.checkArgument(this.getGameMode() == GameMode.SPECTATOR, "Player must be in spectator mode");
+         this.getHandle().setCamera((entity == null) ? null : ((CraftEntity) entity).getHandle());
+     }
+@@ -3056,6 +3078,10 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
+ 
+         @Override
+         public void respawn() {
++            if (AsyncWorldTicker.isFullWorker()) {
++                AsyncWorldTicker.run(() -> this.respawn());
++                return;
++            }
+             if (CraftPlayer.this.getHealth() <= 0 && CraftPlayer.this.isOnline()) {
+                 CraftPlayer.this.server.getServer().getPlayerList().respawn(CraftPlayer.this.getHandle(), false, Entity.RemovalReason.KILLED, org.bukkit.event.player.PlayerRespawnEvent.RespawnReason.PLUGIN);
+             }
+diff --git a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+index 0218f3ee9..e29cf2ac6 100644
+--- a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
++++ b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+@@ -2419,7 +2419,8 @@ public class CraftEventFactory {
+ 
+     }
+ 
+-    private static BlockLockCheckEvent LAST_BLOCK_LOCK_CHECK_EVENT = null;
++    // SnowBall - the caller checks the result and sends notifications on the same world worker.
++    private static final ThreadLocal<BlockLockCheckEvent> LAST_BLOCK_LOCK_CHECK_EVENT = new ThreadLocal<>();
+ 
+     public static boolean callBlockLockCheckEvent(
+         BlockEntity blockEntity,
+@@ -2439,7 +2440,7 @@ public class CraftEventFactory {
+             if (event.getResult() == org.bukkit.event.Event.Result.ALLOW) {
+                 return true;
+             } else if (event.getResult() == org.bukkit.event.Event.Result.DENY || !code.canUnlock(player, event.isUsingCustomKeyItemStack() ? org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(event.getKeyItem()) : player.getMainHandItem())) {
+-                LAST_BLOCK_LOCK_CHECK_EVENT = event;
++                LAST_BLOCK_LOCK_CHECK_EVENT.set(event);
+                 return false;
+             }
+         }
+@@ -2447,9 +2448,9 @@ public class CraftEventFactory {
+     }
+ 
+     public static boolean sendChestLockedNotifications(Vec3 pos) {
+-        if (LAST_BLOCK_LOCK_CHECK_EVENT != null) {
+-            final io.papermc.paper.event.block.BlockLockCheckEvent event = LAST_BLOCK_LOCK_CHECK_EVENT;
+-            LAST_BLOCK_LOCK_CHECK_EVENT = null;
++        final BlockLockCheckEvent event = LAST_BLOCK_LOCK_CHECK_EVENT.get();
++        if (event != null) {
++            LAST_BLOCK_LOCK_CHECK_EVENT.remove();
+             if (event.getLockedMessage() != null) {
+                 event.getPlayer().sendActionBar(event.getLockedMessage());
+             }
+diff --git a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+index 6d8a050a1..152cb4722 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
++++ b/src/main/java/org/bukkit/craftbukkit/scoreboard/CraftScoreboardManager.java
+@@ -98,7 +98,16 @@ public final class CraftScoreboardManager implements ScoreboardManager {
+ 
+     // CraftBukkit method
+     public void forAllObjectives(ObjectiveCriteria criteria, ScoreHolder holder, Consumer<ScoreAccess> consumer) {
+-        for (CraftScoreboard scoreboard : this.scoreboards) {
++        // WeakCollection removes stale references while iterating. Never hold its lock across a handoff.
++        final Collection<CraftScoreboard> boards;
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            synchronized (this.scoreboards) {
++                boards = new java.util.ArrayList<>(this.scoreboards);
++            }
++        } else {
++            boards = this.scoreboards;
++        }
++        for (CraftScoreboard scoreboard : boards) {
+             scoreboard.getHandle().forAllObjectives(criteria, holder, consumer);
+         }
+     }
+diff --git a/src/main/java/org/spigotmc/AsyncCatcher.java b/src/main/java/org/spigotmc/AsyncCatcher.java
+index 7e7a0ed94..bab2f487d 100644
+--- a/src/main/java/org/spigotmc/AsyncCatcher.java
++++ b/src/main/java/org/spigotmc/AsyncCatcher.java
+@@ -4,6 +4,14 @@ import net.minecraft.server.MinecraftServer;
+ 
+ public class AsyncCatcher {
+ 
++    public static void catchOp(net.minecraft.world.level.Level world, String reason) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(world)) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(world, reason);
++        } else {
++            catchOp(reason);
++        }
++    }
++
+     public static void catchOp(String reason) {
+         if (!ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) { // Paper - chunk system
+             MinecraftServer.LOGGER.error("Thread {} failed main thread check: {}", Thread.currentThread().getName(), reason, new Throwable()); // Paper

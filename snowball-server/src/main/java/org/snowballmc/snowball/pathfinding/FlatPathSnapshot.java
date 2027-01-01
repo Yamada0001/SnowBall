@@ -49,7 +49,7 @@ public final class FlatPathSnapshot {
     }
 
     public static boolean isOwnerThread(final ServerLevel level) {
-        return Thread.currentThread() == level.getServer().getRunningThread();
+        return Thread.currentThread() == level.getServer().getRunningThread() || org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(level);
     }
 
     private static boolean supports(final ServerLevel level, final Mob mob) {

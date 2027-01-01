@@ -103,6 +103,84 @@ class ParallelSensorPhaseTest {
     }
 
     @Test
+    void smallAndAlreadySortedInputsDoNotStartWorkers() {
+        try (var phase = new ParallelSensorPhase(threads -> fail("Unnecessary handoff"), 0)) {
+            final List<Candidate> small = candidates(ParallelSensorPhase.MIN_PARALLEL - 1);
+            final List<Candidate> expected = vanillaOrder(small);
+            assertTrue(phase.trySort(small, Candidate::distance, 1));
+            assertEquals(expected, small);
+            final List<Candidate> sorted = List.copyOf(vanillaOrder(candidates(ParallelSensorPhase.MAX_CANDIDATES)));
+            assertTrue(phase.trySort(sorted, Candidate::distance, 1)); // immutable: no publication needed
+        }
+    }
+
+    @Test
+    void preservesEverySignificantBitAcrossPartitionsAndAdjacentCollisionRuns() {
+        final Random random = new Random(165);
+        try (var phase = new ParallelSensorPhase(threads -> poolWithOneQueueSlot(), TimeUnit.SECONDS.toNanos(2))) {
+            for (final int size : new int[] {ParallelSensorPhase.MIN_CANDIDATES, 143, ParallelSensorPhase.MIN_PARALLEL + 1,
+                ParallelSensorPhase.MAX_CANDIDATES}) {
+                final List<Candidate> input = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    final long tail = random.nextInt(16384);
+                    final long bits = switch (i % 6) {
+                        case 0 -> tail;
+                        case 1 -> Double.doubleToLongBits(1.0) + tail;
+                        case 2 -> Double.doubleToLongBits(-1.0) + tail;
+                        case 3 -> Double.doubleToLongBits(Double.NaN) + tail;
+                        case 4 -> random.nextLong();
+                        default -> Double.doubleToLongBits(-0.0);
+                    };
+                    input.add(new Candidate(i, Double.longBitsToDouble(bits)));
+                }
+                final List<Candidate> expected = vanillaOrder(input);
+                assertTrue(phase.trySort(input, Candidate::distance, 1));
+                assertEquals(expected, input);
+            }
+        }
+    }
+
+    @Test
+    void startsAffinityHookOnWorkerBeforeFirstTaskEvenIfBindingFails() throws Exception {
+        final var started = new AtomicReference<Thread>();
+        try (var pool = ParallelSensorPhase.createPool(1, () -> {
+            started.set(Thread.currentThread());
+            throw new UnsatisfiedLinkError("injected unavailable platform");
+        })) {
+            final Thread worker = pool.submit(Thread::currentThread).get(2, TimeUnit.SECONDS);
+            assertSame(worker, started.get());
+            assertNotSame(Thread.currentThread(), worker);
+        }
+    }
+
+    @Test
+    void concurrentOwnersPublishOnlyTheirOwnResults() throws Exception {
+        try (var phase = new ParallelSensorPhase(threads -> ParallelSensorPhase.createPool(threads, () -> {}), TimeUnit.SECONDS.toNanos(2));
+             var owners = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+            final List<Future<?>> results = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+                final int size = ParallelSensorPhase.MIN_PARALLEL + i;
+                results.add(owners.submit(() -> {
+                    final Thread owner = Thread.currentThread();
+                    final List<Candidate> input = candidates(size);
+                    final List<Candidate> expected = vanillaOrder(input);
+                    if (!phase.trySort(input, candidate -> {
+                        assertSame(owner, Thread.currentThread());
+                        return candidate.distance();
+                    }, 2)) {
+                        assertEquals(candidates(size), input);
+                        input.sort(Comparator.comparingDouble(Candidate::distance));
+                    }
+                    assertEquals(expected, input);
+                }));
+            }
+            for (final Future<?> result : results) {
+                result.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     void queueSaturationLeavesOriginalEncounterOrderForInlineFallback() throws InterruptedException {
         final ThreadPoolExecutor pool = poolWithOneQueueSlot();
         final var started = new CountDownLatch(1);
@@ -110,7 +188,7 @@ class ParallelSensorPhaseTest {
         try (var phase = new ParallelSensorPhase(threads -> pool, TimeUnit.SECONDS.toNanos(2))) {
             occupyWorker(pool, started, release);
             pool.submit(() -> {});
-            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_CANDIDATES);
+            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_PARALLEL);
             final List<Candidate> actual = new ArrayList<>(original);
             assertFalse(phase.trySort(actual, Candidate::distance, 1));
             assertEquals(original, actual);
@@ -130,7 +208,7 @@ class ParallelSensorPhaseTest {
         final var release = new CountDownLatch(1);
         try (var phase = new ParallelSensorPhase(threads -> pool, 0)) {
             occupyWorker(pool, started, release);
-            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_CANDIDATES);
+            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_PARALLEL);
             final List<Candidate> actual = new ArrayList<>(original);
             assertFalse(phase.trySort(actual, Candidate::distance, 1));
             assertEquals(original, actual);
@@ -153,7 +231,7 @@ class ParallelSensorPhaseTest {
             }
         };
         try (var phase = new ParallelSensorPhase(threads -> pool, TimeUnit.SECONDS.toNanos(2))) {
-            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_CANDIDATES);
+            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_PARALLEL);
             final List<Candidate> actual = new ArrayList<>(original);
             assertFalse(phase.trySort(actual, Candidate::distance, 1));
             assertEquals(original, actual);
@@ -176,7 +254,7 @@ class ParallelSensorPhaseTest {
         final var release = new CountDownLatch(1);
         try (var phase = new ParallelSensorPhase(threads -> pool, TimeUnit.SECONDS.toNanos(2))) {
             occupyWorker(pool, started, release);
-            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_CANDIDATES);
+            final List<Candidate> original = candidates(ParallelSensorPhase.MIN_PARALLEL);
             final List<Candidate> actual = new ArrayList<>(original);
             assertFalse(phase.trySort(actual, Candidate::distance, 1));
             assertTrue(Thread.currentThread().isInterrupted());
@@ -197,7 +275,7 @@ class ParallelSensorPhaseTest {
             starts.incrementAndGet();
             return pool;
         }, TimeUnit.SECONDS.toNanos(2))) {
-            assertTrue(phase.trySort(candidates(ParallelSensorPhase.MIN_CANDIDATES), Candidate::distance, 1));
+            assertTrue(phase.trySort(candidates(ParallelSensorPhase.MIN_PARALLEL), Candidate::distance, 1));
             final var started = new CountDownLatch(1);
             final var release = new CountDownLatch(1);
             try {
@@ -207,7 +285,7 @@ class ParallelSensorPhaseTest {
                 phase.close();
                 assertTrue(queued.isCancelled());
                 assertTrue(pool.isShutdown());
-                assertFalse(phase.trySort(candidates(ParallelSensorPhase.MIN_CANDIDATES), candidate -> fail(), 1));
+                assertFalse(phase.trySort(candidates(ParallelSensorPhase.MIN_PARALLEL), candidate -> fail(), 1));
                 assertEquals(1, starts.get());
                 assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS));
             } finally {

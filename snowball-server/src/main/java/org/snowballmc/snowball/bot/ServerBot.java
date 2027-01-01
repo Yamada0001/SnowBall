@@ -68,6 +68,7 @@ import org.snowballmc.snowball.event.bot.BotCreateEvent;
 import org.snowballmc.snowball.event.bot.BotDeathEvent;
 import org.snowballmc.snowball.event.bot.BotInventoryOpenEvent;
 import org.snowballmc.snowball.event.bot.BotRemoveEvent;
+import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
 import org.snowballmc.snowball.plugin.MinecraftInternalPlugin;
 import org.snowballmc.snowball.util.MathUtils;
 
@@ -126,6 +127,11 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public void tick() {
+        // Bot actions and livingEntityTick can both transfer this player in place before the tick ends.
+        if (AsyncWorldTicker.isFullWorker()) {
+            snowball$runOwnedTick(this, this::tick);
+            return;
+        }
         if (!this.isAlive()) {
             return;
         }
@@ -178,6 +184,10 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public void doTick() {
+        if (AsyncWorldTicker.isFullWorker()) {
+            snowball$runOwnedTick(this, this::doTick);
+            return;
+        }
         if (!this.isAlive()) {
             this.die(this.damageSources().generic());
             return;
@@ -254,6 +264,10 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public void rideTick() {
+        if (AsyncWorldTicker.isFullWorker()) {
+            snowball$runOwnedTick(this, this::rideTick);
+            return;
+        }
         super.rideTick();
         this.handsBusy = false;
         if (this.getControlledVehicle() instanceof AbstractBoat abstractBoat) {
@@ -265,6 +279,9 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public @Nullable ServerBot teleport(@NotNull TeleportTransition teleportTransition) {
+        if (AsyncWorldTicker.isFullWorker()) {
+            return AsyncWorldTicker.call(() -> this.teleport(teleportTransition));
+        }
         if (this.isSleeping() || this.isRemoved()) {
             return null;
         }
@@ -311,6 +328,10 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public void setServerLevel(@NotNull ServerLevel level) {
+        if (AsyncWorldTicker.isFullWorker()) {
+            AsyncWorldTicker.run(() -> this.setServerLevel(level));
+            return;
+        }
         BotList.INSTANCE.updateBotLevel(this, level);
         super.setServerLevel(level);
     }
@@ -512,6 +533,10 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public void die(@NotNull DamageSource damageSource) {
+        if (AsyncWorldTicker.isFullWorker()) {
+            AsyncWorldTicker.run(() -> this.die(damageSource));
+            return;
+        }
         boolean flag = this.level().getGameRules().get(GameRules.SHOW_DEATH_MESSAGES);
         Component defaultMessage = this.getCombatTracker().getDeathMessage();
 
@@ -561,6 +586,9 @@ public class ServerBot extends ServerPlayer {
 
     @Override
     public boolean startRiding(@NotNull Entity vehicle, boolean force, boolean sendGameEvent) {
+        if (AsyncWorldTicker.isFullWorker()) {
+            return AsyncWorldTicker.call(() -> this.startRiding(vehicle, force, sendGameEvent));
+        }
         if (super.startRiding(vehicle, force, sendGameEvent)) {
             if (vehicle.getControllingPassenger() == this) { // see net.minecraft.server.networkServerGamePacketListenerImpl#handleMoveVehicle
                 this.setDeltaMovement(Vec3.ZERO);

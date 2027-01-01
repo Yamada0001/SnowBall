@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:10:00 +0800
+Subject: [PATCH] Combine heightmap updates and batch ticker removals
+
+Adapted for Paper 26.3 from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index d8e37a4..26aa731 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -127,7 +127,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         .add(new ExplosionParticleInfo(ParticleTypes.POOF, 0.5F, 1.0F))
+         .add(new ExplosionParticleInfo(ParticleTypes.SMOKE, 1.0F, 1.0F))
+         .build();
+-    public final List<TickingBlockEntity> blockEntityTickers = Lists.newArrayList();
++    public final List<TickingBlockEntity> blockEntityTickers = new org.snowballmc.snowball.optimizations.BlockEntityTickersList(); // SnowBall
+     protected final net.minecraft.world.level.redstone.NeighborUpdater neighborUpdater; // Leaves - instantBlockUpdaterReintroduced
+     private final List<TickingBlockEntity> pendingBlockEntityTickers = Lists.newArrayList();
+     private boolean tickingBlockEntities;
+@@ -1544,14 +1544,14 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         final long gameTime = trackSleepingTickers ? this.getGameTime() : 0L;
+ 
+         int tickedEntities = 0; // Paper - rewrite chunk system
+-        // Paper start - Fix MC-117075 use removeAll
+-        final it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<@Nullable TickingBlockEntity> toRemove = new it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet<>();
+-        toRemove.add(null);
+-        for (int tickerIndex = 0; tickerIndex < this.blockEntityTickers.size(); tickerIndex++) {
+-            final TickingBlockEntity ticker = this.blockEntityTickers.get(tickerIndex);
+-        // Paper end - Fix MC-117075 use removeAll
+-            if (ticker.isRemoved()) {
+-                toRemove.add(ticker); // Paper - Fix MC-117075 use removeAll
++        // SnowBall start - defer removals by identity, without scanning the list again on clean ticks
++        final var tickers = (org.snowballmc.snowball.optimizations.BlockEntityTickersList)this.blockEntityTickers;
++        final var toRemove = tickers.beginRemovals();
++        for (int tickerIndex = 0; tickerIndex < tickers.size(); tickerIndex++) {
++            final TickingBlockEntity ticker = tickers.get(tickerIndex);
++            if (ticker == null || ticker.isRemoved()) {
++                toRemove.add(ticker); // Paper - MC-117075
++        // SnowBall end - defer removals by identity
+             } else if (tickBlockEntities) {
+                 // Leaf #1050: a sleeping hopper has a turn even though its delegate has no position.
+                 if (trackSleepingTickers && ticker instanceof LevelChunk.RebindableTickingBlockEntityWrapper wrapper) {
+@@ -1567,7 +1567,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+         }
+ 
+-        this.blockEntityTickers.removeAll(toRemove); // Paper - Fix MC-117075 use removeAll
++        tickers.removeMarked(toRemove); // SnowBall - stable identity removal (MC-117075)
+         this.tickingBlockEntities = false;
+     }
+ 
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index d01fa7a..45134a6 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -399,10 +399,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+             ++this.snowball$cullingRevision;
+         } // SnowBall end - raytrace entity culling
+         Block newBlock = state.getBlock(); try { // Leaves start - update suppression crash fix
+-        this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(localX, y, localZ, state);
+-        this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(localX, y, localZ, state);
++        Heightmap.snowball$updateCombined(this.heightmaps, localX, y, localZ, state); // SnowBall - share column scans
+         boolean isEmpty = section.hasOnlyAir();
+         if (wasEmpty != isEmpty) {
+             this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, isEmpty);
+diff --git a/net/minecraft/world/level/levelgen/Heightmap.java b/net/minecraft/world/level/levelgen/Heightmap.java
+index 22990ff..c850790 100644
+--- a/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -6,6 +6,7 @@ import io.netty.buffer.ByteBuf;
+ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+ import java.util.EnumSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Set;
+ import java.util.function.IntFunction;
+ import java.util.function.Predicate;
+@@ -90,6 +91,50 @@ public class Heightmap {
+         }
+     }
+ 
++    // SnowBall start - update the four live heightmaps with one downward scan
++    private boolean snowball$needsRescan(final int x, final int y, final int z, final BlockState state) {
++        final int top = this.getHighestTaken(x, z);
++        if (y < top) return false;
++        if (!this.isOpaque.test(state)) return y == top;
++        if (y > top) this.setHeight(x, z, y + 1);
++        return false;
++    }
++
++    public static void snowball$updateCombined(final Map<Types, Heightmap> maps, final int x, final int y, final int z, final BlockState state) {
++        final Heightmap motion = maps.get(Types.MOTION_BLOCKING);
++        final Heightmap noLeaves = maps.get(Types.MOTION_BLOCKING_NO_LEAVES);
++        final Heightmap floor = maps.get(Types.OCEAN_FLOOR);
++        final Heightmap surface = maps.get(Types.WORLD_SURFACE);
++        boolean scanMotion = motion.snowball$needsRescan(x, y, z, state);
++        boolean scanNoLeaves = noLeaves.snowball$needsRescan(x, y, z, state);
++        boolean scanFloor = floor.snowball$needsRescan(x, y, z, state);
++        boolean scanSurface = surface.snowball$needsRescan(x, y, z, state);
++
++        final ChunkAccess chunk = motion.chunk;
++        final int minY = chunk.getMinY();
++        for (int below = y - 1; scanMotion || scanNoLeaves || scanFloor || scanSurface; --below) {
++            // One sentinel step resolves any empty columns to minY without reading outside the chunk.
++            final BlockState candidate = below < minY ? null : chunk.getBlockState(x, below, z);
++            if (scanMotion && (candidate == null || motion.isOpaque.test(candidate))) {
++                motion.setHeight(x, z, below + 1);
++                scanMotion = false;
++            }
++            if (scanNoLeaves && (candidate == null || noLeaves.isOpaque.test(candidate))) {
++                noLeaves.setHeight(x, z, below + 1);
++                scanNoLeaves = false;
++            }
++            if (scanFloor && (candidate == null || floor.isOpaque.test(candidate))) {
++                floor.setHeight(x, z, below + 1);
++                scanFloor = false;
++            }
++            if (scanSurface && (candidate == null || surface.isOpaque.test(candidate))) {
++                surface.setHeight(x, z, below + 1);
++                scanSurface = false;
++            }
++        }
++    }
++    // SnowBall end - update the four live heightmaps with one downward scan
++
+     public boolean update(final int localX, final int localY, final int localZ, final BlockState state) {
+         int firstAvailable = this.getFirstAvailable(localX, localZ);
+         if (localY <= firstAvailable - 2) {

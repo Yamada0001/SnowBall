@@ -110,6 +110,22 @@ class NaturalSpawnCountPipelineTest {
         assertThrows(RejectedExecutionException.class, () -> executor.execute(() -> { }));
     }
 
+    @Test
+    void worldBudgetAllowsConcurrentCountsWithoutAnUnboundedBacklog() throws Exception {
+        var gate = new java.util.concurrent.CountDownLatch(2);
+        try (var pool = NaturalSpawnCountPipeline.newExecutor(2)) {
+            java.util.concurrent.Callable<Boolean> count = () -> {
+                gate.countDown();
+                return gate.await(5, TimeUnit.SECONDS);
+            };
+            var first = pool.submit(count);
+            var second = pool.submit(count);
+            assertTrue(first.get());
+            assertTrue(second.get());
+            assertEquals(8, pool.getQueue().remainingCapacity());
+        }
+    }
+
     private static final class ManualExecutor implements Executor {
         private Runnable next;
 

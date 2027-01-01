@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:10:00 +0800
+Subject: [PATCH] Cache brain plans and reuse path search state
+
+Adapted for Paper 26.3 from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/net/minecraft/world/entity/ai/Brain.java b/net/minecraft/world/entity/ai/Brain.java
+index 2b22bbf..0119f27 100644
+--- a/net/minecraft/world/entity/ai/Brain.java
++++ b/net/minecraft/world/entity/ai/Brain.java
+@@ -34,12 +34,14 @@ import net.minecraft.world.entity.ai.sensing.SensorType;
+ import net.minecraft.world.entity.schedule.Activity;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.optimizations.MaskedList; // SnowBall - cached behavior plan
+ 
+ public class Brain<E extends LivingEntity> {
+     private static final int SCHEDULE_UPDATE_DELAY = 20;
+     private final Map<MemoryModuleType<?>, MemorySlot<?>> memories = Maps.newHashMap();
+     private final Map<SensorType<? extends Sensor<? super E>>, Sensor<? super E>> sensors = Maps.newLinkedHashMap();
+     private final Map<Integer, Map<Activity, Set<BehaviorControl<? super E>>>> availableBehaviorsByPriority = Maps.newTreeMap();
++    private @Nullable BehaviorPlan<E> behaviorPlan; // SnowBall - cached behavior plan
+     private @Nullable EnvironmentAttribute<Activity> schedule;
+     private final Map<Activity, Set<Pair<MemoryModuleType<?>, MemoryStatus>>> activityRequirements = Maps.newHashMap();
+     private final Map<Activity, Set<MemoryModuleType<?>>> activityMemoriesToEraseWhenStopped = Maps.newHashMap();
+@@ -267,19 +269,44 @@ public class Brain<E extends LivingEntity> {
+     @VisibleForDebug
+     public List<BehaviorControl<? super E>> getRunningBehaviors() {
+         List<BehaviorControl<? super E>> runningBehaviours = new ObjectArrayList<>();
++        this.behaviorPlan().tasks().forEachVisible(behavior -> behavior.getStatus() == Behavior.Status.RUNNING, runningBehaviours::add);
++        return runningBehaviours;
++    }
+ 
+-        for (Map<Activity, Set<BehaviorControl<? super E>>> behavioursByActivities : this.availableBehaviorsByPriority.values()) {
+-            for (Set<BehaviorControl<? super E>> behaviors : behavioursByActivities.values()) {
+-                for (BehaviorControl<? super E> behavior : behaviors) {
+-                    if (behavior.getStatus() == Behavior.Status.RUNNING) {
+-                        runningBehaviours.add(behavior);
+-                    }
++    // SnowBall start - only cache states whose getter reads a field covered by our transition hooks.
++    private static final ClassValue<Boolean> TRACKABLE = new ClassValue<>() {
++        @Override
++        protected Boolean computeValue(final Class<?> type) {
++            try {
++                Class<?> getter = type.getMethod("getStatus").getDeclaringClass();
++                return getter == Behavior.class || getter == net.minecraft.world.entity.ai.behavior.OneShot.class
++                    || getter == net.minecraft.world.entity.ai.behavior.GateBehavior.class || getter == net.minecraft.world.entity.ai.behavior.DoNothing.class;
++            } catch (ReflectiveOperationException | SecurityException ignored) {
++                return false;
++            }
++        }
++    };
++    private record BehaviorGroup(Activity activity, int end) {}
++
++    private record BehaviorPlan<T extends LivingEntity>(List<BehaviorGroup> groups, MaskedList<BehaviorControl<? super T>> tasks) {}
++
++    private BehaviorPlan<E> behaviorPlan() {
++        if (this.behaviorPlan == null) {
++            List<BehaviorGroup> groups = new ObjectArrayList<>();
++            List<BehaviorControl<? super E>> tasks = new ObjectArrayList<>();
++            for (Map<Activity, Set<BehaviorControl<? super E>>> byActivity : this.availableBehaviorsByPriority.values()) {
++                for (Entry<Activity, Set<BehaviorControl<? super E>>> entry : byActivity.entrySet()) {
++                    tasks.addAll(entry.getValue());
++                    groups.add(new BehaviorGroup(entry.getKey(), tasks.size()));
+                 }
+             }
++            MaskedList<BehaviorControl<? super E>> running = new MaskedList<>(tasks);
++            running.trackVisibility(task -> TRACKABLE.get(task.getClass()));
++            this.behaviorPlan = new BehaviorPlan<>(groups, running);
+         }
+-
+-        return runningBehaviours;
++        return this.behaviorPlan;
+     }
++    // SnowBall end - cached behavior plan
+ 
+     public void useDefaultActivity() {
+         this.setActiveActivity(this.defaultActivity);
+@@ -370,12 +397,14 @@ public class Brain<E extends LivingEntity> {
+                 .computeIfAbsent(pair.getFirst(), key -> Maps.newHashMap())
+                 .computeIfAbsent(activity, key -> Sets.newLinkedHashSet())
+                 .add(behavior);
++            this.behaviorPlan = null; // SnowBall - rebuild after each registration (getRequiredMemories may re-enter)
+         }
+     }
+ 
+     @VisibleForTesting
+     public void removeAllBehaviors() {
+         this.availableBehaviorsByPriority.clear();
++        this.behaviorPlan = null; // SnowBall - cached behavior plan
+     }
+ 
+     public boolean isActive(final Activity activity) {
+@@ -402,34 +431,35 @@ public class Brain<E extends LivingEntity> {
+     public void stopAll(final ServerLevel level, final E body) {
+         long timestamp = body.level().getGameTime();
+ 
+-        for (BehaviorControl<? super E> behavior : this.getRunningBehaviors()) {
+-            behavior.doStop(level, body, timestamp);
+-        }
++        this.behaviorPlan().tasks().forEachVisible(behavior -> behavior.getStatus() == Behavior.Status.RUNNING,
++            behavior -> behavior.doStop(level, body, timestamp));
+     }
+ 
+     private void startEachNonRunningBehavior(final ServerLevel level, final E body) {
+         long time = level.getGameTime();
+ 
+-        for (Map<Activity, Set<BehaviorControl<? super E>>> behavioursByActivities : this.availableBehaviorsByPriority.values()) {
+-            for (Entry<Activity, Set<BehaviorControl<? super E>>> behavioursForActivity : behavioursByActivities.entrySet()) {
+-                Activity activity = behavioursForActivity.getKey();
+-                if (this.activeActivities.contains(activity)) {
+-                    for (BehaviorControl<? super E> behavior : behavioursForActivity.getValue()) {
+-                        if (behavior.getStatus() == Behavior.Status.STOPPED) {
+-                            behavior.tryStart(level, body, time);
+-                        }
++        // SnowBall - a callback can change activity; vanilla checks once per priority/activity group.
++        BehaviorPlan<E> plan = this.behaviorPlan();
++        int start = 0;
++        for (int groupIndex = 0; groupIndex < plan.groups().size(); groupIndex++) {
++            BehaviorGroup group = plan.groups().get(groupIndex);
++            if (this.activeActivities.contains(group.activity())) {
++                for (int i = start; i < group.end(); i++) {
++                    BehaviorControl<? super E> behavior = plan.tasks().get(i);
++                    if (behavior.getStatus() == Behavior.Status.STOPPED) {
++                        behavior.tryStart(level, body, time);
+                     }
+                 }
+             }
++            start = group.end();
+         }
+     }
+ 
+     private void tickEachRunningBehavior(final ServerLevel level, final E body) {
+         long timestamp = level.getGameTime();
+ 
+-        for (BehaviorControl<? super E> behavior : this.getRunningBehaviors()) {
+-            behavior.tickOrStop(level, body, timestamp);
+-        }
++        this.behaviorPlan().tasks().forEachVisible(behavior -> behavior.getStatus() == Behavior.Status.RUNNING,
++            behavior -> behavior.tickOrStop(level, body, timestamp));
+     }
+ 
+     private boolean activityRequirementsAreMet(final Activity activity) {
+diff --git a/net/minecraft/world/entity/ai/behavior/Behavior.java b/net/minecraft/world/entity/ai/behavior/Behavior.java
+index f78464b..cc2f77c 100644
+--- a/net/minecraft/world/entity/ai/behavior/Behavior.java
++++ b/net/minecraft/world/entity/ai/behavior/Behavior.java
+@@ -2,16 +2,29 @@ package net.minecraft.world.entity.ai.behavior;
+ 
+ import java.util.Map;
+ import java.util.Set;
++import org.snowballmc.snowball.optimizations.MaskedList; // SnowBall - live running mask
+ import java.util.Map.Entry;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+ import net.minecraft.world.entity.ai.memory.MemoryStatus;
+ 
+-public abstract class Behavior<E extends LivingEntity> implements BehaviorControl<E> {
++public abstract class Behavior<E extends LivingEntity> implements BehaviorControl<E>, MaskedList.Tracked {
+     public static final int DEFAULT_DURATION = 60;
+     protected final Map<MemoryModuleType<?>, MemoryStatus> entryCondition;
+     private Behavior.Status status = Behavior.Status.STOPPED;
++    // SnowBall start - publish before callbacks so nested stopAll observes the new state.
++    private MaskedList.Visibility snowball$mask;
++    private int snowball$slot;
++
++    @Override
++    public final void snowball$track(final MaskedList.Visibility mask, final int slot) {
++        if (this.snowball$mask != null) this.snowball$mask.invalidate();
++        this.snowball$mask = mask;
++        this.snowball$slot = slot;
++        mask.set(slot, this.status == Behavior.Status.RUNNING);
++    }
++    // SnowBall end - live running mask
+     private long endTimestamp;
+     private final int minDuration;
+     private final int maxDuration;
+@@ -59,6 +72,7 @@ public abstract class Behavior<E extends LivingEntity> implements BehaviorContro
+         // Paper end - configurable behavior tick rate and timings
+         if (this.hasRequiredMemories(body) && this.checkExtraStartConditions(level, body)) {
+             this.status = Behavior.Status.RUNNING;
++            if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, true); // SnowBall
+             int duration = this.minDuration + level.getRandom().nextInt(this.maxDuration + 1 - this.minDuration);
+             this.endTimestamp = timestamp + duration;
+             this.start(level, body, timestamp);
+@@ -86,6 +100,7 @@ public abstract class Behavior<E extends LivingEntity> implements BehaviorContro
+     @Override
+     public final void doStop(final ServerLevel level, final E body, final long timestamp) {
+         this.status = Behavior.Status.STOPPED;
++        if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, false); // SnowBall
+         this.stop(level, body, timestamp);
+     }
+ 
+diff --git a/net/minecraft/world/entity/ai/behavior/DoNothing.java b/net/minecraft/world/entity/ai/behavior/DoNothing.java
+index d78ec93..461504c 100644
+--- a/net/minecraft/world/entity/ai/behavior/DoNothing.java
++++ b/net/minecraft/world/entity/ai/behavior/DoNothing.java
+@@ -2,13 +2,26 @@ package net.minecraft.world.entity.ai.behavior;
+ 
+ import java.util.Set;
+ import net.minecraft.server.level.ServerLevel;
++import org.snowballmc.snowball.optimizations.MaskedList; // SnowBall - live running mask
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+ 
+-public class DoNothing implements BehaviorControl<LivingEntity> {
++public class DoNothing implements BehaviorControl<LivingEntity>, MaskedList.Tracked {
+     private final int minDuration;
+     private final int maxDuration;
+     private Behavior.Status status = Behavior.Status.STOPPED;
++    // SnowBall start - publish before callbacks so nested stopAll observes the new state.
++    private MaskedList.Visibility snowball$mask;
++    private int snowball$slot;
++
++    @Override
++    public final void snowball$track(final MaskedList.Visibility mask, final int slot) {
++        if (this.snowball$mask != null) this.snowball$mask.invalidate();
++        this.snowball$mask = mask;
++        this.snowball$slot = slot;
++        mask.set(slot, this.status == Behavior.Status.RUNNING);
++    }
++    // SnowBall end - live running mask
+     private long endTimestamp;
+ 
+     public DoNothing(final int minDuration, final int maxDuration) {
+@@ -29,6 +42,7 @@ public class DoNothing implements BehaviorControl<LivingEntity> {
+     @Override
+     public final boolean tryStart(final ServerLevel level, final LivingEntity body, final long timestamp) {
+         this.status = Behavior.Status.RUNNING;
++        if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, true); // SnowBall
+         int duration = this.minDuration + level.getRandom().nextInt(this.maxDuration + 1 - this.minDuration);
+         this.endTimestamp = timestamp + duration;
+         return true;
+@@ -44,6 +58,7 @@ public class DoNothing implements BehaviorControl<LivingEntity> {
+     @Override
+     public final void doStop(final ServerLevel level, final LivingEntity body, final long timestamp) {
+         this.status = Behavior.Status.STOPPED;
++        if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, false); // SnowBall
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/entity/ai/behavior/GateBehavior.java b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+index 3adfb33..ba1d7a5 100644
+--- a/net/minecraft/world/entity/ai/behavior/GateBehavior.java
++++ b/net/minecraft/world/entity/ai/behavior/GateBehavior.java
+@@ -5,6 +5,7 @@ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import org.snowballmc.snowball.optimizations.MaskedList; // SnowBall - live running mask
+ import java.util.Map.Entry;
+ import java.util.function.Consumer;
+ import java.util.stream.Collectors;
+@@ -14,13 +15,25 @@ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.memory.MemoryModuleType;
+ import net.minecraft.world.entity.ai.memory.MemoryStatus;
+ 
+-public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E> {
++public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>, MaskedList.Tracked {
+     private final Map<MemoryModuleType<?>, MemoryStatus> entryCondition;
+     private final Set<MemoryModuleType<?>> exitErasedMemories;
+     private final GateBehavior.OrderPolicy orderPolicy;
+     private final GateBehavior.RunningPolicy runningPolicy;
+     private final ShufflingList<BehaviorControl<? super E>> behaviors = new ShufflingList<>(false); // Paper - Fix Concurrency issue in ShufflingList during worldgen
+     private Behavior.Status status = Behavior.Status.STOPPED;
++    // SnowBall start - publish before callbacks so nested stopAll observes the new state.
++    private MaskedList.Visibility snowball$mask;
++    private int snowball$slot;
++
++    @Override
++    public final void snowball$track(final MaskedList.Visibility mask, final int slot) {
++        if (this.snowball$mask != null) this.snowball$mask.invalidate();
++        this.snowball$mask = mask;
++        this.snowball$slot = slot;
++        mask.set(slot, this.status == Behavior.Status.RUNNING);
++    }
++    // SnowBall end - live running mask
+ 
+     public GateBehavior(
+         final Map<MemoryModuleType<?>, MemoryStatus> entryCondition,
+@@ -68,6 +81,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
+         if (this.hasRequiredMemories(body)) {
+             this.status = Behavior.Status.RUNNING;
++            if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, true); // SnowBall
+             this.orderPolicy.apply(this.behaviors);
+             this.runningPolicy.apply(this.behaviors, level, body, timestamp); // Paper - Perf: Remove streams from hot code
+             return true;
+@@ -93,6 +107,7 @@ public class GateBehavior<E extends LivingEntity> implements BehaviorControl<E>
+     @Override
+     public final void doStop(final ServerLevel level, final E body, final long timestamp) {
+         this.status = Behavior.Status.STOPPED;
++        if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, false); // SnowBall
+         // Paper start - Perf: Remove streams from hot code
+         for (final BehaviorControl<? super E> behavior : this.behaviors) {
+             if (behavior.getStatus() == Behavior.Status.RUNNING) {
+diff --git a/net/minecraft/world/entity/ai/behavior/OneShot.java b/net/minecraft/world/entity/ai/behavior/OneShot.java
+index d7b97e3..fdb8f0e 100644
+--- a/net/minecraft/world/entity/ai/behavior/OneShot.java
++++ b/net/minecraft/world/entity/ai/behavior/OneShot.java
+@@ -1,11 +1,24 @@
+ package net.minecraft.world.entity.ai.behavior;
+ 
+ import net.minecraft.server.level.ServerLevel;
++import org.snowballmc.snowball.optimizations.MaskedList; // SnowBall - live running mask
+ import net.minecraft.world.entity.LivingEntity;
+ import net.minecraft.world.entity.ai.behavior.declarative.Trigger;
+ 
+-public abstract class OneShot<E extends LivingEntity> implements BehaviorControl<E>, Trigger<E> {
++public abstract class OneShot<E extends LivingEntity> implements BehaviorControl<E>, Trigger<E>, MaskedList.Tracked {
+     private Behavior.Status status = Behavior.Status.STOPPED;
++    // SnowBall start - publish before callbacks so nested stopAll observes the new state.
++    private MaskedList.Visibility snowball$mask;
++    private int snowball$slot;
++
++    @Override
++    public final void snowball$track(final MaskedList.Visibility mask, final int slot) {
++        if (this.snowball$mask != null) this.snowball$mask.invalidate();
++        this.snowball$mask = mask;
++        this.snowball$slot = slot;
++        mask.set(slot, this.status == Behavior.Status.RUNNING);
++    }
++    // SnowBall end - live running mask
+ 
+     @Override
+     public final Behavior.Status getStatus() {
+@@ -16,6 +29,7 @@ public abstract class OneShot<E extends LivingEntity> implements BehaviorControl
+     public final boolean tryStart(final ServerLevel level, final E body, final long timestamp) {
+         if (this.trigger(level, body, timestamp)) {
+             this.status = Behavior.Status.RUNNING;
++            if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, true); // SnowBall
+             return true;
+         } else {
+             return false;
+@@ -30,6 +44,7 @@ public abstract class OneShot<E extends LivingEntity> implements BehaviorControl
+     @Override
+     public final void doStop(final ServerLevel level, final E body, final long timestamp) {
+         this.status = Behavior.Status.STOPPED;
++        if (this.snowball$mask != null) this.snowball$mask.set(this.snowball$slot, false); // SnowBall
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java b/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
+index 21d969b..a8a25bc 100644
+--- a/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/AmphibiousNodeEvaluator.java
+@@ -16,6 +16,10 @@ public class AmphibiousNodeEvaluator extends WalkNodeEvaluator {
+         this.prefersShallowSwimming = prefersShallowSwimming;
+     }
+ 
++    public boolean prefersShallowSwimming() { // SnowBall - immutable evaluator cache variant
++        return this.prefersShallowSwimming;
++    }
++
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+diff --git a/net/minecraft/world/level/pathfinder/BinaryHeap.java b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+index 2cb6d13..f0d48d5 100644
+--- a/net/minecraft/world/level/pathfinder/BinaryHeap.java
++++ b/net/minecraft/world/level/pathfinder/BinaryHeap.java
+@@ -24,6 +24,7 @@ public class BinaryHeap {
+     }
+ 
+     public void clear() {
++        Arrays.fill(this.heap, 0, this.size, null); // SnowBall - release cached search nodes
+         this.size = 0;
+     }
+ 
+diff --git a/net/minecraft/world/level/pathfinder/NodeEvaluator.java b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+index f4a3076..9398355 100644
+--- a/net/minecraft/world/level/pathfinder/NodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/NodeEvaluator.java
+@@ -33,8 +33,14 @@ public abstract class NodeEvaluator {
+     }
+ 
+     public void done() {
++        this.snowballClearPathReferences();
++    }
++
++    // SnowBall - also safe after a partial prepare or a failed mob callback.
++    public final void snowballClearPathReferences() {
+         this.currentContext = null;
+         this.mob = null;
++        this.nodes.clear();
+     }
+ 
+     protected Node getNode(final BlockPos pos) {
+diff --git a/net/minecraft/world/level/pathfinder/PathFinder.java b/net/minecraft/world/level/pathfinder/PathFinder.java
+index 7c788d5..35d4556 100644
+--- a/net/minecraft/world/level/pathfinder/PathFinder.java
++++ b/net/minecraft/world/level/pathfinder/PathFinder.java
+@@ -18,13 +18,12 @@ import net.minecraft.util.profiling.metrics.MetricCategory;
+ import net.minecraft.world.entity.Mob;
+ import net.minecraft.world.level.PathNavigationRegion;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.optimizations.NodeEvaluatorCache; // SnowBall - synchronous search cache
+ 
+ public class PathFinder {
+     private static final float FUDGING = 1.5F;
+-    private final Node[] neighbors = new Node[32];
+     private int maxVisitedNodes;
+     public final NodeEvaluator nodeEvaluator;
+-    private final BinaryHeap openSet = new BinaryHeap();
+     private BooleanSupplier captureDebug = () -> false;
+ 
+     public PathFinder(final NodeEvaluator nodeEvaluator, final int maxVisitedNodes) {
+@@ -58,48 +57,54 @@ public class PathFinder {
+         final int reachRange,
+         final float maxVisitedNodesMultiplier
+     ) {
+-        this.openSet.clear();
+-        this.nodeEvaluator.prepare(level, entity);
+-        Node from = this.nodeEvaluator.getStart();
+-        if (from == null) {
+-            return null;
+-        }
++        // SnowBall start - the navigation owns its settings; only a synchronous search owns the scratch data.
++        try (NodeEvaluatorCache.Search search = NodeEvaluatorCache.acquire(this.nodeEvaluator, level, entity)) {
++            NodeEvaluator evaluator = search.evaluator;
++            // MoveControl also queries the navigation's evaluator outside the search (notably for swimming).
++            this.nodeEvaluator.entityWidth = evaluator.entityWidth;
++            this.nodeEvaluator.entityHeight = evaluator.entityHeight;
++            this.nodeEvaluator.entityDepth = evaluator.entityDepth;
++            Node from = evaluator.getStart();
++            if (from == null) {
++                return null;
++            }
+ 
+-        // Paper start - Perf: remove streams and optimize collection
+-        List<Map.Entry<Target, BlockPos>> tos = Lists.newArrayList();
+-        for (BlockPos pos : targets) {
+-            tos.add(new java.util.AbstractMap.SimpleEntry<>(this.nodeEvaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
++            List<Map.Entry<Target, BlockPos>> tos = Lists.newArrayList();
++            for (BlockPos pos : targets) {
++                tos.add(new java.util.AbstractMap.SimpleEntry<>(evaluator.getTarget(pos.getX(), pos.getY(), pos.getZ()), pos));
++            }
++            ProfilerFiller profiler = Profiler.get();
++            profiler.push("find_path");
++            try {
++                profiler.markForCharting(MetricCategory.PATH_FINDING);
++                return this.findPath(search, from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
++            } finally {
++                profiler.pop();
++            }
+         }
+-        // Paper end - Perf: remove streams and optimize collection
+-        Path path = this.findPath(from, tos, maxPathLength, reachRange, maxVisitedNodesMultiplier);
+-        this.nodeEvaluator.done();
+-        return path;
+     }
+ 
+     private @Nullable Path findPath(
+-        final Node from, final List<Map.Entry<Target, BlockPos>> targets, final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier // Paper - optimize collection
++        final NodeEvaluatorCache.Search search, final Node from, final List<Map.Entry<Target, BlockPos>> targets,
++        final float maxPathLength, final int reachRange, final float maxVisitedNodesMultiplier
+     ) {
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("find_path");
+-        profiler.markForCharting(MetricCategory.PATH_FINDING);
+-        //Set<Target> targets = targetMap.keySet(); // Paper - unused
++        // SnowBall end - synchronous search cache
+         from.g = 0.0F;
+         from.h = this.getBestH(from, targets);
+         from.f = from.h;
+-        this.openSet.clear();
+-        this.openSet.insert(from);
++        search.openSet.insert(from);
+         boolean captureDebug = this.captureDebug.getAsBoolean();
+         Set<Node> closedSet = captureDebug ? new HashSet<>() : Set.of();
+         int count = 0;
+         List<Map.Entry<Target, BlockPos>> reachedTargets = Lists.newArrayListWithExpectedSize(targets.size()); // Paper - optimize collection
+         int maxVisitedNodesAdjusted = this.adjustedMaxVisitedNodes(maxVisitedNodesMultiplier); // Leaves - Bounded async pathfinding
+ 
+-        while (!this.openSet.isEmpty()) {
++        while (!search.openSet.isEmpty()) {
+             if (++count >= maxVisitedNodesAdjusted) {
+                 break;
+             }
+ 
+-            Node current = this.openSet.pop();
++            Node current = search.openSet.pop();
+             current.closed = true;
+ 
+             // Paper start - Perf: remove streams and optimize collection
+@@ -122,10 +127,10 @@ public class PathFinder {
+             }
+ 
+             if (!(current.distanceTo(from) >= maxPathLength)) {
+-                int neighborCount = this.nodeEvaluator.getNeighbors(this.neighbors, current);
++                int neighborCount = search.evaluator.getNeighbors(search.neighbors, current);
+ 
+                 for (int i = 0; i < neighborCount; i++) {
+-                    Node neighbor = this.neighbors[i];
++                    Node neighbor = search.neighbors[i];
+                     float distance = this.distance(current, neighbor);
+                     neighbor.walkedDistance = current.walkedDistance + distance;
+                     float tentativeGScore = current.g + distance + neighbor.costMalus;
+@@ -134,10 +139,10 @@ public class PathFinder {
+                         neighbor.g = tentativeGScore;
+                         neighbor.h = this.getBestH(neighbor, targets) * 1.5F;
+                         if (neighbor.inOpenSet()) {
+-                            this.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
++                            search.openSet.changeCost(neighbor, neighbor.g + neighbor.h);
+                         } else {
+                             neighbor.f = neighbor.g + neighbor.h;
+-                            this.openSet.insert(neighbor);
++                            search.openSet.insert(neighbor);
+                         }
+                     }
+                 }
+@@ -156,13 +161,12 @@ public class PathFinder {
+                 best = path;
+             }
+         }
+-        profiler.pop();
+         if (captureDebug && best != null) {
+             Set<Target> set = Sets.newHashSet();
+             for(Map.Entry<Target, BlockPos> entry : targets) {
+                 set.add(entry.getKey());
+             }
+-            best.setDebug(List.of(this.openSet.getHeap()), List.copyOf(closedSet), set);
++            best.setDebug(List.of(search.openSet.getHeap()), List.copyOf(closedSet), set);
+         }
+         return best;
+         // Paper end - Perf: remove streams and optimize collection
+diff --git a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+index e555584..8cd86bf 100644
+--- a/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/SwimNodeEvaluator.java
+@@ -22,6 +22,10 @@ public class SwimNodeEvaluator extends NodeEvaluator {
+         this.allowBreaching = allowBreaching;
+     }
+ 
++    public boolean allowBreaching() { // SnowBall - immutable evaluator cache variant
++        return this.allowBreaching;
++    }
++
+     @Override
+     public void prepare(final PathNavigationRegion level, final Mob entity) {
+         super.prepare(level, entity);
+diff --git a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+index 7beeebd..1910599 100644
+--- a/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
++++ b/net/minecraft/world/level/pathfinder/WalkNodeEvaluator.java
+@@ -45,6 +45,7 @@ public class WalkNodeEvaluator extends NodeEvaluator {
+         this.mob.onPathfindingDone();
+         this.pathTypesByPosCacheByMob.clear();
+         this.collisionCache.clear();
++        java.util.Arrays.fill(this.reusableNeighbors, null); // SnowBall - release cached search nodes
+         super.done();
+     }
+ 

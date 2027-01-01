@@ -75,6 +75,23 @@ public final class TickBenchmark {
             paused.tick(999999, 65536, (pos, type) -> fired++);
             if (fired != 2 || paused.count() != size - 2) throw new AssertionError("Missed wake-up");
         }
+        for (int size : new int[] {1024, 4096, 16384}) {
+            boolean[] ready = {false};
+            LevelTicks<String> paused = new LevelTicks<>(key -> ready[0]);
+            for (int i = 0; i < size; ++i) {
+                paused.addContainer(new ChunkPos(i, 0), new LevelChunkTicks<>());
+                paused.schedule(new ScheduledTick<>("paused", new BlockPos(i * 16, 0, 0), i < 32 ? 0 : 1_000_000, i));
+            }
+            fired = 0;
+            measure("blocked/32-of-" + size, Math.max(500, 2000000 / size), i -> {
+                paused.tick(i, 65536, (pos, type) -> fired++);
+                sink = paused;
+            });
+            if (fired != 0) throw new AssertionError("Paused chunk ticked early");
+            ready[0] = true;
+            paused.tick(999999, 65536, (pos, type) -> fired++);
+            if (fired != 32 || paused.count() != size - 32) throw new AssertionError("Missed wake-up");
+        }
         var collector = new InsideBlockEffectApplier.StepBasedCollector();
         measure("empty-contact", 300000, i -> {
             collector.advanceStep(i, BlockPos.ZERO);

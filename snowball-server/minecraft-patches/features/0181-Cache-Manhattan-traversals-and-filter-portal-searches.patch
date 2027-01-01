@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:10:00 +0800
+Subject: [PATCH] Cache Manhattan traversals and filter portal searches
+
+Adapted for Paper 26.3 from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/net/minecraft/core/BlockPos.java b/net/minecraft/core/BlockPos.java
+index cb69ad3..96861e2 100644
+--- a/net/minecraft/core/BlockPos.java
++++ b/net/minecraft/core/BlockPos.java
+@@ -326,7 +326,16 @@ public class BlockPos extends Vec3i {
+         return manhattanOrdered(origin, reachX, reachY, reachZ, reachX + reachY + reachZ);
+     }
+ 
++    // SnowBall start - cache small Manhattan traversals without changing their order
++    private static final org.snowballmc.snowball.optimizations.IterateOutwardsCache OUTWARDS_CACHE =
++        new org.snowballmc.snowball.optimizations.IterateOutwardsCache(BlockPos::manhattanOrderedUncached);
++
+     private static Iterable<BlockPos> manhattanOrdered(final BlockPos origin, final int reachX, final int reachY, final int reachZ, final int maxDepth) {
++        return OUTWARDS_CACHE.iterate(origin, reachX, reachY, reachZ, maxDepth);
++    }
++
++    private static Iterable<BlockPos> manhattanOrderedUncached(final BlockPos origin, final int reachX, final int reachY, final int reachZ, final int maxDepth) {
++        // SnowBall end - cache small Manhattan traversals
+         int originX = origin.getX();
+         int originY = origin.getY();
+         int originZ = origin.getZ();
+diff --git a/net/minecraft/world/level/dimension/end/EnderDragonFight.java b/net/minecraft/world/level/dimension/end/EnderDragonFight.java
+index 26a72fa..bc31b4c 100644
+--- a/net/minecraft/world/level/dimension/end/EnderDragonFight.java
++++ b/net/minecraft/world/level/dimension/end/EnderDragonFight.java
+@@ -324,6 +324,17 @@ public class EnderDragonFight extends SavedData {
+     private int cachePortalOriginIteratorY = -1;
+     // Leaves end - optimizedDragonRespawn
+ 
++    // SnowBall start - reject impossible exit portals before trying every rotation
++    private BlockPattern.@Nullable BlockPatternMatch findExitPortalAt(final BlockPos pos, final boolean partial) {
++        // The five aisles of exitPortalPattern require 1 + 1 + 1 + 17 + 21 bedrock blocks.
++        if (!org.snowballmc.snowball.optimizations.BlockSearch.mayMatch(this.level, this.exitPortalPattern, pos, partial, Blocks.BEDROCK, 41)) {
++            return null;
++        }
++        return partial ? org.snowballmc.snowball.util.BlockPatternHelper.partialSearchAround(this.exitPortalPattern, this.level, pos)
++            : this.exitPortalPattern.find(this.level, pos);
++    }
++    // SnowBall end - reject impossible exit portals before trying every rotation
++
+     public BlockPattern.@Nullable BlockPatternMatch findExitPortal() {
+         if (org.snowballmc.snowball.LeavesConfig.performance.optimizedDragonRespawn) {
+             for (int x = cachePortalChunkIteratorX; x <= 8; ++x) {
+@@ -334,7 +345,7 @@ public class EnderDragonFight extends SavedData {
+                             continue;
+                         }
+                         if (blockEntity instanceof TheEndPortalBlockEntity) {
+-                            BlockPattern.BlockPatternMatch match = this.exitPortalPattern.find(this.level, blockEntity.getBlockPos());
++                            BlockPattern.BlockPatternMatch match = this.findExitPortalAt(blockEntity.getBlockPos(), false);
+                             if (match != null) {
+                                 BlockPos posInWorld = match.getBlock(3, 3, 3).getPos();
+                                 if (this.exitPortalLocation == null) {
+@@ -360,12 +371,7 @@ public class EnderDragonFight extends SavedData {
+                 }
+                 boolean notFirstSearch = false;
+                 for (int y = startY; y >= this.level.getMinY(); --y) {
+-                    BlockPattern.BlockPatternMatch match;
+-                    if (notFirstSearch) {
+-                        match = org.snowballmc.snowball.util.BlockPatternHelper.partialSearchAround(this.exitPortalPattern, this.level, new BlockPos(endPodiumLocation.getX(), y, endPodiumLocation.getZ()));
+-                    } else {
+-                        match = this.exitPortalPattern.find(this.level, new BlockPos(endPodiumLocation.getX(), y, endPodiumLocation.getZ()));
+-                    }
++                    BlockPattern.BlockPatternMatch match = this.findExitPortalAt(new BlockPos(endPodiumLocation.getX(), y, endPodiumLocation.getZ()), notFirstSearch);
+                     if (match != null) {
+                         if (this.exitPortalLocation == null) {
+                             this.exitPortalLocation = match.getBlock(3, 3, 3).getPos();
+@@ -388,7 +394,7 @@ public class EnderDragonFight extends SavedData {
+ 
+                 for (BlockEntity blockEntity : chunk.getBlockEntities().values()) {
+                     if (blockEntity instanceof TheEndPortalBlockEntity) {
+-                        BlockPattern.BlockPatternMatch match = this.exitPortalPattern.find(this.level, blockEntity.getBlockPos());
++                        BlockPattern.BlockPatternMatch match = this.findExitPortalAt(blockEntity.getBlockPos(), false);
+                         if (match != null) {
+                             BlockPos posInWorld = match.getBlock(3, 3, 3).getPos();
+                             if (this.exitPortalLocation == null) {
+@@ -407,7 +413,7 @@ public class EnderDragonFight extends SavedData {
+         int maxY = this.level.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING, endPodiumLocation).getY();
+ 
+         for (int y = maxY; y >= this.level.getMinY(); y--) {
+-            BlockPattern.BlockPatternMatch match = this.exitPortalPattern.find(this.level, new BlockPos(endPodiumLocation.getX(), y, endPodiumLocation.getZ()));
++            BlockPattern.BlockPatternMatch match = this.findExitPortalAt(new BlockPos(endPodiumLocation.getX(), y, endPodiumLocation.getZ()), false);
+             if (match != null) {
+                 if (this.exitPortalLocation == null) {
+                     this.exitPortalLocation = match.getBlock(3, 3, 3).getPos();

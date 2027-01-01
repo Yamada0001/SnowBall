@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 19:10:00 +0800
+Subject: [PATCH] Prepare sparse world tick queues behind a barrier
+
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index b043ca4..120d4d2 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -1,6 +1,5 @@
+ package net.minecraft.world.ticks;
+ 
+-import it.unimi.dsi.fastutil.longs.Long2LongMap;
+ import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+ import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
+@@ -36,13 +35,23 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     // Strictly before this bound, only the recorded chunk could be due. Equal bounds force a scan.
+     private long snowball$otherDeadline = Long.MAX_VALUE;
+     private long snowball$firstChunk;
+-    // Recheck a small, unchanged set of paused chunks in the map's original iteration order.
+-    private final long[] snowball$pausedKeys = new long[8];
++    // Only primitive keys cross the preparation barrier. All changes to the deadline map invalidate the plan.
++    private static final int MAX_CACHED_KEYS = 4096;
++    private long[] snowball$pausedKeys = new long[8];
+     private int snowball$pausedCount;
++    private boolean snowball$prepared;
+     private long snowball$pausedAt;
+     private long snowball$nextFuture;
+     private final Long2ObjectMap<LevelChunkTicks<T>> allContainers = new Long2ObjectOpenHashMap<>();
+-    private final Long2LongMap nextTickForContainer = Util.make(new Long2LongOpenHashMap(), m -> m.defaultReturnValue(Long.MAX_VALUE));
++    private final Deadlines nextTickForContainer = Util.make(new Deadlines(), m -> m.defaultReturnValue(Long.MAX_VALUE));
++
++    private static final class Deadlines extends Long2LongOpenHashMap {
++        // Fastutil's iterator visits displaced wrap-around keys last, and unlike remove(key) never shrinks.
++        // Use ordinary removals only when neither case is possible, even if every candidate wakes up.
++        boolean canDrainDirectly(final int candidates) {
++            return this.size - candidates >= this.maxFill / 4 && (this.key[0] == 0L || this.key[this.n - 1] == 0L);
++        }
++    }
+     private final Queue<LevelChunkTicks<T>> containersToTick = new PriorityQueue<>(CONTAINER_DRAIN_ORDER);
+     private final Queue<ScheduledTick<T>> toRunThisTick = new ArrayDeque<>();
+     private final List<ScheduledTick<T>> alreadyRunThisTick = new ArrayList<>();
+@@ -122,6 +131,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     }
+ 
+     private void snowball$collectSingleChunk(final long currentTick, final int limit, final ProfilerFiller profiler) {
++        this.snowball$pausedCount = 0;
+         final long key = this.snowball$firstChunk;
+         // Clearing or unloading a chunk may leave a stale hint. The map and live queue are authoritative.
+         final long deadline = this.nextTickForContainer.get(key);
+@@ -161,13 +171,93 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         }
+     }
+ 
++    private void snowball$remember(final int index, final long key) {
++        if (index >= MAX_CACHED_KEYS) return;
++        if (index == this.snowball$pausedKeys.length) {
++            this.snowball$pausedKeys = java.util.Arrays.copyOf(this.snowball$pausedKeys, index * 2);
++        }
++        this.snowball$pausedKeys[index] = key;
++    }
++
++    private boolean snowball$hasPlan(final long tick) {
++        return this.snowball$pausedCount > 0 && tick >= this.snowball$pausedAt && tick < this.snowball$nextFuture;
++    }
++
++    public boolean snowball$needsPreparation(final long tick) {
++        return this.nextTickForContainer.size() >= 4096 && tick >= this.snowball$otherDeadline
++            && !this.snowball$hasPlan(tick);
++    }
++
++    // Exclusive ownership of this queue until the barrier. Never query chunks or run game callbacks here.
++    public void snowball$prepare(final long tick) {
++        if (!this.snowball$needsPreparation(tick)) return;
++        this.snowball$pausedCount = 0;
++        int due = 0;
++        long future = Long.MAX_VALUE;
++        final ObjectIterator<Entry> it = Long2LongMaps.fastIterator(this.nextTickForContainer);
++        while (it.hasNext()) {
++            final Entry entry = it.next();
++            final long deadline = entry.getLongValue();
++            if (deadline <= tick) {
++                if (due == MAX_CACHED_KEYS) return; // dense overload: retain the authoritative iterator
++                this.snowball$remember(due++, entry.getLongKey());
++            } else {
++                future = Math.min(future, deadline);
++            }
++        }
++        if (due == 0) {
++            this.snowball$earliestTick = this.snowball$otherDeadline = future;
++        } else {
++            this.snowball$pausedAt = tick;
++            this.snowball$nextFuture = future;
++            this.snowball$pausedCount = due;
++            this.snowball$prepared = true;
++        }
++    }
++
++    // Commit only on the owner, in the same order as the deadline iterator. The tick predicate may
++    // change between preparation and consumption, including during an earlier world's plugin events.
++    private void snowball$drainPlan(final long tick) {
++        final int count = this.snowball$pausedCount;
++        this.snowball$pausedCount = 0;
++        long earliest = this.snowball$nextFuture;
++        boolean unchanged = true;
++        for (int i = 0; i < count; ++i) {
++            final long key = this.snowball$pausedKeys[i];
++            final LevelChunkTicks<T> container = this.allContainers.get(key);
++            final ScheduledTick<T> head = container == null ? null : container.peek();
++            if (head == null) {
++                this.nextTickForContainer.remove(key);
++            } else if (head.triggerTick() > tick) {
++                this.nextTickForContainer.put(key, head.triggerTick());
++                earliest = Math.min(earliest, head.triggerTick());
++            } else if (this.tickCheck.test(key)) {
++                this.nextTickForContainer.remove(key);
++                this.containersToTick.add(container);
++            } else {
++                earliest = Math.min(earliest, this.nextTickForContainer.get(key));
++                continue;
++            }
++            unchanged = false;
++        }
++        if (unchanged) this.snowball$pausedCount = count;
++        this.snowball$earliestTick = this.snowball$otherDeadline = earliest;
++    }
++
+     private void sortContainersToTick(final long currentTick) {
+         int checked = 0;
+         boolean woke = false;
+-        if (this.snowball$pausedCount > 0 && currentTick >= this.snowball$pausedAt && currentTick < this.snowball$nextFuture) {
++        if (this.snowball$hasPlan(currentTick)) {
++            // A confirmed paused set usually stays paused. Probe it without any deadline-map lookups.
++            if (this.snowball$prepared && this.nextTickForContainer.canDrainDirectly(this.snowball$pausedCount)) {
++                this.snowball$prepared = false;
++                this.snowball$drainPlan(currentTick);
++                return;
++            }
+             while (checked < this.snowball$pausedCount) {
+                 final long key = this.snowball$pausedKeys[checked];
+-                final ScheduledTick<T> head = this.allContainers.get(key).peek();
++                final LevelChunkTicks<T> container = this.allContainers.get(key);
++                final ScheduledTick<T> head = container == null ? null : container.peek();
+                 if (head == null || head.triggerTick() > currentTick) break;
+                 if (this.tickCheck.test(key)) {
+                     woke = true;
+@@ -209,8 +299,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+                         it.remove();
+                         this.containersToTick.add(candidateContainer);
+                     } else {
+-                        if (paused < this.snowball$pausedKeys.length) this.snowball$pausedKeys[paused] = chunkPos;
+-                        ++paused;
++                        this.snowball$remember(paused++, chunkPos);
+                         earliest = Math.min(earliest, nextTick);
+                     }
+                 }
+@@ -221,6 +310,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         // Removals can shift hash slots. Only reuse a pass that left the map structurally unchanged.
+         if (paused > 0 && paused <= this.snowball$pausedKeys.length && size == this.nextTickForContainer.size()) {
+             this.snowball$pausedCount = paused;
++            this.snowball$prepared = false;
+             this.snowball$pausedAt = currentTick;
+             this.snowball$nextFuture = future;
+         }

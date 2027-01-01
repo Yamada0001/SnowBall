@@ -1,6 +1,25 @@
 # EtheriumMC 三项实验功能移植战略书
 
-**进度：配置已接入；实体遮挡与两类感知器的距离排序已实现。整世界 tick 仍串行，目前只交付计时和前置修复。下文保留原始目标与验收标准。**
+**当前实现（Paper 26.3 #278，至 Minecraft 0185 / Paper 0020 / API 0010）**：下文是最初移植目标与历史限制；现在的默认值、启用条件和回退规则以 `config/Experimental-SB.yml` 为准。
+
+- 开启 PWT 且 `active-worlds: false` 时，多个活跃世界可在屏障内并行扫描方块、流体计划刻期限。工作线程不调用区块资格判断、游戏回调或插件；提交时重新检查，队列变化、时间倒退或下个期限到达时旧计划失效。只有连续满足空闲条件的世界才并行整轮 tick。插件、传送、区块加载等尚未达到任意活跃世界整轮并行的验收标准。
+- `async.auto-thread-allocation` 仅自动配置 SnowBall 世界调度，不启用区域并行。`disable-hard-throw: true` 仍拒绝。另行启用异步自然刷怪计数时，独立统计池按世界并发上限分配；生成实体仍在世界所有者线程，同步插件事件由主线程处理。
+- 感知优化覆盖最近生物、物品和玩家的稳定距离排序。32–2047 项使用本地数值键，2048–4096 项可并行，超限、超时或拒绝派工时走原排序；不提前执行 Brain 或视线判断。专家模式可为传感器平台线程请求 CPU 亲和性，绑定结果看启动日志。
+- 基准：`./gradlew -I scripts/TickBenchmark.gradle -PpwtOnly :snowball-server:tickBenchmark` 交替对比 0177 和当前计划刻；另有 `:snowball-server:worldPreparationBenchmark` 和 `:snowball-server:sensorDistanceBenchmark`（同样使用 `-I`）。这些是局部基准，不能推算整服 TPS。
+
+## OpenUniverseSpigot 算法适配（#278）
+
+参照 [OpenUniverseSpigot 6eb7d87](https://github.com/Yamada0001/OpenUniverseSpigot/tree/6eb7d87228e0028368f19935216a2be6130ab274) 的算法和使用点，按 26.3 的类、线程归属和存储协议独立实现。未找到上游明确的代码许可，不打包其二进制或反编译源码。按文件顺序应用 Minecraft 0178–0185、Paper Server 0020、API 0010，并同时保留两个模块的 `src` 辅助类。
+
+- 0180：方块写入合并四类高度图向下扫描，仍由 Paper 同步压缩数据与原始高度。方块实体列表仅在有标记时按身份批量清理，保留休眠和中途任务。
+- 0181：小范围曼哈顿遍历缓存相对偏移，按范围及深度区分，32 槽最多存储约 2 MiB 偏移数据。末地出口图案用区段调色板和 41 块基岩的必要条件预筛；区块缺失时交还原匹配器。
+- 0182：Brain 缓存注册顺序和活动组；四类内置行为在启停时同步运行位图，自定义状态、重复槽或旧共享绑定回退到逐项判断。同步 A* 按线程及六种原生配置借还评估器、堆和邻居数组；定制评估器不入池。
+- 0183：方块状态的局部哈希调色板按身份索引，保留存档和网络 ID 顺序，不替换生物群系和全局路径。
+- API 0010：JDK 25 在 `-jar` 前加 `--add-modules=jdk.incubator.vector` 才能启用地图 SIMD。只优化 `MapPalette.imageToBytes`，保留插件自定义缓存、透明度阈值、等距首色及标量尾部。
+- 0184 是历史协作模式；0185 与 Paper 0020 将 `active-worlds` 升级为实验性整轮模式。升级前曾开启该键的服务器应先关闭，在副本上重新验证。手动配置 `async.parallel-world-ticking.enable: true`、`active-worlds: true`、`thread-count: 2` 或更高、`disable-hard-throw: false`，重启生效。保留 PWT 原有自动分配、线程上限与关服屏障；不并行同一世界内部的区域。
+- 每轮按加载表过滤关闭中的世界，准备物理与实体移动监听状态、延迟补偿；通用游戏事件与漏斗按实际监听状态判断。每个所有者执行 `ServerLevel.tick`，包含天气、计划刻、区块、玩家与其他实体、方块实体和回收。记录最近 100/200/1200 个 tick 的耗时（20 TPS 时约 5/10/60 秒，含等待）；每 20 tick 按实体 ID 错峰发送时间包，仅复用相同默认时间视图。
+- 不把世界线程注册为 Bukkit 主线程。同步插件事件、跨世界传送、全局任务、需阻塞的区块加载及部分共享操作须等同批所有者停靠或退出，再交给原服务端线程。普通实体走原版门处理时在本 tick 的 postTick 提交传送；珍珠、假人、发射器和部分红石操作可能整段交接。异常等待已提交任务结束后上报，不回放游戏逻辑。`worldPreparationBenchmark` 只测历史准备路径，不能作为整服吞吐数据。
+- 风险：停靠会增加延迟，不能保证任意插件的静态状态、异步任务、跨世界重入或直接 NMS 操作安全。尤其不要从回调等待另一世界线程。建议先在副本测试传送、区块加载、红石、计分板、自动保存与关服重启；出现问题关闭 `active-worlds` 并重启。
 
 ## 1. 版本与证据
 
@@ -12,9 +31,9 @@
 
 ## 2. `Experimental-SB.yml` 的配置契约
 
-本次交付的 [配置样稿](../config/Experimental-SB.yml) 有 22 个叶键，沿用可核对的上游 YAML 层级，不加 `settings.` 包装。三功能主体为 **6 + 11 + 2** 个键，另含 3 个相关共享控制项。默认值是上游声明中的 YAML 初始值，不把 CPU 解析结果写回文件。注释采用中文并覆盖原配置的单位、自动值、豁免、性能与兼容性代价，不声称是上游原文件的逐字拷贝。
+本次交付的 [配置样稿](../config/Experimental-SB.yml) 有 24 个叶键，含 SnowBall 新增的 `active-worlds` 和 `disable-world-time-packet-reuse`，其余沿用可核对的上游 YAML 层级，不加 `settings.` 包装。三功能主体为 **8 + 11 + 2** 个键，另含 3 个相关共享控制项。默认值是上游声明中的 YAML 初始值，不把 CPU 解析结果写回文件。注释采用中文并覆盖原配置的单位、自动值、豁免、性能与兼容性代价，不声称是上游原文件的逐字拷贝。
 
-- **世界并行（`async.parallel-world-ticking`）**：`enable`、`thread-count`、`log-container-creation-stacktraces`、`disable-hard-throw`、`use-per-world-tps-bar`、`show-tps-of-server-instead-of-world`。分别验证启停、最大同时运行数、诊断日志、线程检查及 TPS 显示选择，不接受无效果的开关。`async.auto-thread-allocation` 在 DivineMC 开启时还会启用 Regionized Chunk Ticking；少于 6 核关闭自动分配，6–8/9–11/12–15/16+ 核分别给世界并行 2/3/4/5 个许可。该附带功能不在本次范围，SnowBall 第一版需明确拒绝 `true` 并禁用世界并行。`disable-hard-throw: true` 同样应拒绝并记录原因，不能关闭线程归属校验。这是有意偏离，不算运行语义 1:1。若要求保留两项原语义，必须作为独立范围再评估，而非悄悄扩大本次移植。
+- **世界并行（`async.parallel-world-ticking`）**：`enable`、`active-worlds`、`disable-world-time-packet-reuse`、`thread-count`、`log-container-creation-stacktraces`、`disable-hard-throw`、`use-per-world-tps-bar`、`show-tps-of-server-instead-of-world`。分别验证启停、最大同时运行数、诊断日志、线程检查及 TPS 显示选择，不接受无效果的开关。`async.auto-thread-allocation` 在 DivineMC 开启时还会启用 Regionized Chunk Ticking；少于 6 核关闭自动分配，6–8/9–11/12–15/16+ 核分别给世界并行 2/3/4/5 个许可。该附带功能不在本次范围，SnowBall 第一版需明确拒绝 `true` 并禁用世界并行。`disable-hard-throw: true` 同样应拒绝并记录原因，不能关闭线程归属校验。这是有意偏离，不算运行语义 1:1。若要求保留两项原语义，必须作为独立范围再评估，而非悄悄扩大本次移植。
 - **实体遮挡（`network.raytrace-entity-culling`）**：11 个键见样稿。线程为整数，`threads <= 0` 取 `clamp(floor(CPU/8),1,4)`；`check-interval-ms` 为整数、执行下限 10；`max-trace-distance` 为整数、执行夹限 16–160；`visibility-timeout-ms` 为长整数；半径/包围盒扩张为小数；`bounding-box-limit` 整数；类型豁免为字符串列表。非法非有限小数、不可表示整数及危险的负值应报出具体路径，禁用对应功能或回退到上次通过校验的配置，不能静默把未知方块视作遮挡。原注释中的「marker armor stand」实际检查的是隐形盔甲架，应测试这一差异。
 - **并行感知（`async.parallel-sensors`）**：`enable: false` 和整数 `max-threads: 0`。正数直用，零为 `max(floor(CPU/4),1)`，负数为 `max(CPU+值,1)`；以源码为准。`async.guru-mode-enable` 与 `async.guru-mode.parallel-sensors-affinity` 配合 JVM 属性 `divinemc.async.guru`，空列表不绑定。若亲和性依赖的平台能力未移植，非空列表必须明确告警、不得静默冒充有效；实测平台与绑定行为是宣称这部分等价的门槛。
 

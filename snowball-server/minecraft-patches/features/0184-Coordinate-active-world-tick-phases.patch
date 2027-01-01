@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:10:00 +0800
+Subject: [PATCH] Coordinate active world tick phases
+
+Adapted for Paper 26.3 from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 448e24a..ffea364 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -267,6 +267,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     // SnowBall start - restricted world tick pilot
+     private boolean snowball$parallelWorldTickPilot; // writes and off-thread reads guarded by stopLock
+     private int snowball$worldTickWorkerCount;
++    private boolean snowball$activeWorlds;
+     private @Nullable ParallelWorldTicker<ServerLevel> snowball$worldTicker;
+     private @Nullable String snowball$worldTickState;
+     // SnowBall end - restricted world tick pilot
+@@ -1923,6 +1924,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             if (this.hasStopped || !this.running) {
+                 return;
+             }
++            this.snowball$activeWorlds = config.activeWorlds();
+             this.snowball$parallelWorldTickPilot = true;
+         }
+         this.snowball$worldTickStatus("inactive: waiting for a batch of at least two consecutive verified idle worlds");
+@@ -1973,7 +1975,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+         // Main-thread game logic is quiescent until every plan is complete. No chunk lookup,
+         // event or tick predicate runs on these workers. Later serial callbacks may invalidate plans.
+-        if (this.levels.size() > 1 && this.tickRateManager.runsNormally()) {
++        if (!this.snowball$activeWorlds && this.levels.size() > 1 && this.tickRateManager.runsNormally()) {
+             List<ServerLevel> jobs = null;
+             for (final ServerLevel level : this.getAllLevels()) {
+                 if (level.snowball$needsTickPreparation()) {
+@@ -2004,6 +2006,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             blocked = "inactive: elytra-aeronautics can tick detached entities";
+         }
+         if (blocked != null) {
++            if (this.snowball$activeWorlds && this.levels.size() > 1) {
++                final List<ServerLevel> active = new ArrayList<>();
++                this.getAllLevels().forEach(active::add);
++                this.snowball$tickActive(active, haveTime, profiler);
++                return;
++            }
+             this.snowball$worldTickStatus(blocked);
+             for (final ServerLevel level : this.getAllLevels()) {
+                 this.snowball$tickLevel(level, haveTime, profiler);
+@@ -2021,6 +2029,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 ++end;
+             }
+             if (end - start < 2) {
++                if (this.snowball$activeWorlds && this.running) {
++                    end = start + 1;
++                    while (end < levels.size() && !this.snowball$isParallelWorldTickCandidate(levels.get(end))) ++end;
++                    if (end - start > 1) {
++                        this.snowball$tickActive(levels.subList(start, end), haveTime, profiler);
++                        ranParallel = true;
++                        start = end;
++                        continue;
++                    }
++                }
+                 this.snowball$tickLevel(levels.get(start++), haveTime, profiler);
+                 continue;
+             }
+@@ -2041,6 +2059,16 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         }
+     }
+ 
++    private void snowball$tickActive(final List<ServerLevel> levels, final BooleanSupplier haveTime, final ProfilerFiller profiler) {
++        this.snowball$worldTickStatus("restricted: cooperative active worlds; gameplay and Bukkit callbacks on the coordinator");
++        profiler.push("cooperativeWorldBarrier");
++        try {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.tick(this.snowball$workers(), levels, level -> level.tick(haveTime));
++        } finally {
++            profiler.pop();
++        }
++    }
++
+     private ReportedException snowball$worldTickException(final ServerLevel level, final Throwable failure) {
+         final CrashReport report = CrashReport.forThrowable(failure, "Exception ticking world");
+         level.fillReportDetails(report);
+@@ -2048,6 +2076,15 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     private void snowball$tickLevel(final ServerLevel level, final BooleanSupplier haveTime, final ProfilerFiller profiler) {
++        this.snowball$tickLevel(level, haveTime, profiler, null);
++    }
++
++    // A parked owner transfers its entire synchronous phase, including lag tracking and profiling.
++    public void snowball$commitWorld(final ServerLevel level, final BooleanSupplier haveTime, final Runnable synchronousPhase) {
++        this.snowball$tickLevel(level, haveTime, Profiler.get(), synchronousPhase);
++    }
++
++    private void snowball$tickLevel(final ServerLevel level, final BooleanSupplier haveTime, final ProfilerFiller profiler, final @Nullable Runnable synchronousPhase) {
+         level.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
+         level.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - Add EntityMoveEvent
+         level.updateLagCompensationTick(); // Paper - lag compensation
+@@ -2059,7 +2096,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             final ProfiledDuration worldTick = JvmProfiler.INSTANCE.onWorldTick(level.dimension(), this.tickCount);
+             boolean completed = false;
+             try {
+-                level.tick(haveTime);
++                if (synchronousPhase == null) level.tick(haveTime);
++                else synchronousPhase.run();
+                 completed = true;
+             } finally {
+                 if (worldTick != null) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index c4ed5de..cfb7f25 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -820,6 +820,18 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     public void tick(final BooleanSupplier haveTime) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.active(this)) {
++            if (this.tickRateManager().runsNormally() && this.snowball$needsTickPreparation()) this.snowball$prepareScheduledTicks();
++            // No owner can touch live state until every synchronous phase in this batch has returned.
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.onCoordinator(this, () ->
++                this.server.snowball$commitWorld(this, haveTime, () -> this.snowball$tickBody(haveTime, true)));
++            this.chunkSource.randomState().garbageCollect();
++            return;
++        }
++        this.snowball$tickBody(haveTime, false);
++    }
++
++    void snowball$tickBody(final BooleanSupplier haveTime, final boolean deferPoolCleanup) {
+         final boolean samplePacing = org.snowballmc.snowball.experimental.world.WorldTpsBar.samplesWorlds(); // SnowBall - experimental TPS bar
+         final long pacingStart = samplePacing ? net.minecraft.util.Util.getNanos() : 0L; // SnowBall - experimental TPS bar
+         ProfilerFiller profiler = Profiler.get();
+@@ -984,7 +996,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         this.debugSynchronizers.tick(this.server.debugSubscribers());
+         profiler.pop();
+-        this.chunkSource.randomState().garbageCollect();
++        if (!deferPoolCleanup) this.chunkSource.randomState().garbageCollect();
+         // SnowBall start - experimental TPS bar
+         if (samplePacing) {
+             if (this.snowball$worldTickPacing == null) {

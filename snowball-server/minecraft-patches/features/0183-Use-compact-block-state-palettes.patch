@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:10:00 +0800
+Subject: [PATCH] Use compact block state palettes
+
+Adapted for Paper 26.3 from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/net/minecraft/world/level/chunk/Configuration.java b/net/minecraft/world/level/chunk/Configuration.java
+index 2521b46..7b6a3b5 100644
+--- a/net/minecraft/world/level/chunk/Configuration.java
++++ b/net/minecraft/world/level/chunk/Configuration.java
+@@ -32,9 +32,10 @@ public interface Configuration {
+         @Override
+         public <T> Palette<T> createPalette(final Strategy<T> strategy, final List<T> paletteEntries) {
+             // Paper start - optimise palette reads
+-            // Force use of hash palette everywhere to eliminate indirection during palette use.
+-            // The hash palette will internally switch to a linear lookup under a given threshold
+-            // for Palette#idFor calls, preserving linear performance.
++            // SnowBall - keep Moonrise's single-value encoding and small-palette linear lookup.
++            if (this.factory == Strategy.HASHMAP_PALETTE_FACTORY) {
++                return this.factory.create(this.bits, paletteEntries);
++            }
+             return ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette.create(this.bits, paletteEntries);
+             // Paper end - optimise palette reads
+         }
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index 496ba3d..2ee449d 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -94,6 +94,9 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+         if (palette instanceof ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette<T> hashMapPalette) {
+             return hashMapPalette.valueFor(paletteIdx);
+         }
++        if (palette instanceof org.snowballmc.snowball.optimizations.CompactHashPalette<T> compact) { // SnowBall - compact block palettes
++            return compact.valueFor(paletteIdx);
++        }
+         return palette.valueFor(paletteIdx);
+     }
+     // Paper end - optimise palette reads
+diff --git a/net/minecraft/world/level/chunk/Strategy.java b/net/minecraft/world/level/chunk/Strategy.java
+index 38e4abe..e8cbb14 100644
+--- a/net/minecraft/world/level/chunk/Strategy.java
++++ b/net/minecraft/world/level/chunk/Strategy.java
+@@ -6,12 +6,13 @@ import net.minecraft.util.Mth;
+ public abstract class Strategy<T> {
+     public static final Palette.Factory SINGLE_VALUE_PALETTE_FACTORY = SingleValuePalette::create; // Paper - Anti-Xray
+     private static final Palette.Factory LINEAR_PALETTE_FACTORY = LinearPalette::create;
+-    private static final Palette.Factory HASHMAP_PALETTE_FACTORY = ca.spottedleaf.moonrise.patches.fast_palette.FastHashMapPalette::create; // Paper - optimise palette reads
++    static final Palette.Factory HASHMAP_PALETTE_FACTORY = org.snowballmc.snowball.optimizations.CompactHashPalette::create; // SnowBall - compact block palettes
+     private static final Configuration ZERO_BITS = new Configuration.Simple(SINGLE_VALUE_PALETTE_FACTORY, 0);
+     private static final Configuration ONE_BIT_LINEAR = new Configuration.Simple(LINEAR_PALETTE_FACTORY, 1);
+     private static final Configuration TWO_BITS_LINEAR = new Configuration.Simple(LINEAR_PALETTE_FACTORY, 2);
+     private static final Configuration THREE_BITS_LINEAR = new Configuration.Simple(LINEAR_PALETTE_FACTORY, 3);
+     private static final Configuration FOUR_BITS_LINEAR = new Configuration.Simple(LINEAR_PALETTE_FACTORY, 4);
++    private static final Configuration FOUR_BITS_HASHMAP = new Configuration.Simple(HASHMAP_PALETTE_FACTORY, 4); // SnowBall - compact block palettes
+     private static final Configuration FIVE_BITS_HASHMAP = new Configuration.Simple(HASHMAP_PALETTE_FACTORY, 5);
+     private static final Configuration SIX_BITS_HASHMAP = new Configuration.Simple(HASHMAP_PALETTE_FACTORY, 6);
+     private static final Configuration SEVEN_BITS_HASHMAP = new Configuration.Simple(HASHMAP_PALETTE_FACTORY, 7);
+@@ -36,7 +37,8 @@ public abstract class Strategy<T> {
+             public Configuration getConfigurationForBitCount(final int entryBits) {
+                 return switch (entryBits) {
+                     case 0 -> Strategy.ZERO_BITS;
+-                    case 1, 2, 3, 4 -> Strategy.FOUR_BITS_LINEAR;
++                    case 1, 2 -> Strategy.FOUR_BITS_LINEAR;
++                    case 3, 4 -> Strategy.FOUR_BITS_HASHMAP; // SnowBall - compact block palettes
+                     case 5 -> Strategy.FIVE_BITS_HASHMAP;
+                     case 6 -> Strategy.SIX_BITS_HASHMAP;
+                     case 7 -> Strategy.SEVEN_BITS_HASHMAP;

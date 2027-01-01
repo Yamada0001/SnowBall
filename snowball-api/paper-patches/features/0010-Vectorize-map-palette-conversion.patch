@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 22:48:00 +0800
+Subject: [PATCH] Vectorize map palette conversion when the vector module is resolved
+
+Adapted for Paper integer color matching from the OpenUniverseSpigot 6eb7d87 design.
+
+diff --git a/src/main/java/org/bukkit/map/MapPalette.java b/src/main/java/org/bukkit/map/MapPalette.java
+index 76ae2750f..fead8a71d 100644
+--- a/src/main/java/org/bukkit/map/MapPalette.java
++++ b/src/main/java/org/bukkit/map/MapPalette.java
+@@ -394,7 +394,12 @@ public final class MapPalette {
+         temp.getRGB(0, 0, temp.getWidth(), temp.getHeight(), pixels, 0, temp.getWidth());
+ 
+         byte[] result = new byte[temp.getWidth() * temp.getHeight()];
+-        for (int i = 0; i < pixels.length; i++) {
++        // Keep plugin-provided palette caches authoritative, including partial/lazy caches.
++        int start = 0;
++        if (mapColorCache == null && pixels.length >= 64 && ModuleLayer.boot().findModule("jdk.incubator.vector").isPresent()) {
++            start = VectorMapPalette.convert(pixels, result);
++        }
++        for (int i = start; i < pixels.length; i++) {
+             result[i] = matchColor(new Color(pixels[i], true));
+         }
+         return result;

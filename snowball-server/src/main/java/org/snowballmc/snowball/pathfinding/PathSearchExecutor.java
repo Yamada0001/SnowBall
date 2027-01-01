@@ -1,6 +1,7 @@
 package org.snowballmc.snowball.pathfinding;
 
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -58,8 +59,9 @@ public final class PathSearchExecutor implements AutoCloseable {
     }
 
     public synchronized void cancel(final FutureTask<FlatPathSearch.Result> task) {
+        // Navigation also calls cancel after consuming a result. Avoid scanning the queue then.
         task.cancel(true);
-        if (this.executor != null) {
+        if (task.isCancelled() && this.executor != null) {
             this.executor.remove(task);
         }
     }
@@ -69,8 +71,14 @@ public final class PathSearchExecutor implements AutoCloseable {
         this.closed = true;
         if (this.executor != null) {
             for (final Runnable task : this.executor.shutdownNow()) {
-                ((FutureTask<?>) task).cancel(false);
+                cancelWaiting(task);
             }
+        }
+    }
+
+    private static void cancelWaiting(final Runnable task) {
+        if (task instanceof Future<?> future) {
+            future.cancel(false);
         }
     }
 
@@ -81,15 +89,20 @@ public final class PathSearchExecutor implements AutoCloseable {
         final ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, idleNanos, TimeUnit.NANOSECONDS,
             new ArrayBlockingQueue<>(queueSize), task -> Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false)
                 .name("Snowball Path Search #" + ids.incrementAndGet()).unstarted(task), (task, executor) -> {
+                    if (flushQueueOnRejection && !executor.isShutdown()) {
+                        final java.util.ArrayList<Runnable> queued = new java.util.ArrayList<>(queueSize);
+                        executor.getQueue().drainTo(queued);
+                        // shutdownNow cannot see tasks already drained onto the caller.
+                        for (final Runnable waiting : queued) {
+                            if (executor.isShutdown()) {
+                                cancelWaiting(waiting);
+                            } else {
+                                waiting.run();
+                            }
+                        }
+                    }
                     if (executor.isShutdown()) {
                         throw new RejectedExecutionException();
-                    }
-                    if (flushQueueOnRejection) {
-                        final java.util.ArrayList<Runnable> queued = new java.util.ArrayList<>();
-                        executor.getQueue().drainTo(queued);
-                        for (final Runnable waiting : queued) {
-                            waiting.run();
-                        }
                     }
                     task.run();
                 });

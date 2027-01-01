@@ -2,8 +2,17 @@
 // Reverse patches only in isolated copies. Run each version once in each position.
 gradle.projectsEvaluated {
     def p = gradle.rootProject.project(':snowball-server')
+    ['worldPreparationBenchmark': 'world.WorldPreparationBenchmark', 'sensorDistanceBenchmark': 'sensors.SensorDistanceSortBenchmark'].each { name, entry ->
+        p.tasks.register(name, JavaExec) {
+            dependsOn p.tasks.named('testClasses')
+            classpath = p.sourceSets.test.runtimeClasspath
+            workingDir = p.layout.buildDirectory.get().asFile
+            mainClass = 'org.snowballmc.snowball.experimental.' + entry
+            jvmArgs '-Xms512m', '-Xmx512m', '--enable-native-access=ALL-UNNAMED'
+        }
+    }
     def variants = [:]
-    ['original', 'previous', 'single'].each { name ->
+    ['original', 'previous', 'single', 'prePwt'].each { name ->
         def dir = 'build/tick-benchmark/' + name
         def copy = p.tasks.register('copyTicks_' + name, Sync) {
             from(p.file('src/minecraft/java')) {
@@ -18,12 +27,20 @@ gradle.projectsEvaluated {
             dependsOn copy
             workingDir gradle.rootProject.projectDir
             commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
-                p.file('minecraft-patches/features/0177-Cache-unchanged-paused-tick-queues.patch')
+                p.file('minecraft-patches/features/0178-Prepare-sparse-world-tick-queues.patch')
         }
         def ready = reverse
-        if (name != 'single') {
-            ready = p.tasks.register('restoreSingle_' + name, Exec) {
+        if (name != 'prePwt') {
+            ready = p.tasks.register('restorePaused_' + name, Exec) {
                 dependsOn reverse
+                workingDir gradle.rootProject.projectDir
+                commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
+                    p.file('minecraft-patches/features/0177-Cache-unchanged-paused-tick-queues.patch')
+            }
+        }
+        if (name != 'single' && name != 'prePwt') {
+            ready = p.tasks.register('restoreSingle_' + name, Exec) {
+                dependsOn 'restorePaused_' + name
                 workingDir gradle.rootProject.projectDir
                 commandLine 'git', 'apply', '--reverse', '--directory=' + dir,
                     p.file('minecraft-patches/features/0169-Avoid-a-full-tick-scan-for-a-single-due-chunk.patch')
@@ -50,12 +67,16 @@ gradle.projectsEvaluated {
         }
     }
     def previous = null
-    ['original1', 'previous1', 'single1', 'patched1', 'previous2', 'patched2', 'single2', 'original2',
-        'patched3', 'original3', 'previous3', 'single3'].each { variant ->
+    def variantsToRun = gradle.startParameter.projectProperties.containsKey('pwtOnly') ?
+        ['prePwt1', 'patched1', 'patched2', 'prePwt2', 'prePwt3', 'patched3'] :
+        ['original1', 'previous1', 'single1', 'prePwt1', 'patched1', 'previous2', 'patched2', 'prePwt2', 'single2', 'original2',
+         'patched3', 'original3', 'previous3', 'single3', 'prePwt3']
+    variantsToRun.each { variant ->
         def lastTask = previous
         def baseline = variants[variant.dropRight(1)]
         previous = p.tasks.register('tickBench_' + variant, JavaExec) {
-            dependsOn p.tasks.named('testClasses'), variants.values()
+            dependsOn p.tasks.named('testClasses')
+            if (baseline != null) dependsOn baseline
             if (lastTask != null) dependsOn lastTask
             def runtime = p.sourceSets.test.runtimeClasspath
             classpath = baseline == null ? runtime : p.files(baseline) + runtime

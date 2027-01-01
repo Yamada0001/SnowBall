@@ -32,6 +32,7 @@ public final class ExperimentalConfig {
     private static final String GURU = "async.guru-mode-enable";
     private static final String AFFINITY = "async.guru-mode.parallel-sensors-affinity";
     private static final int MAX_WORKERS = 256;
+    private static final int MAX_WORLD_WORKERS = 16;
     private static final Map<String, Object> DEFAULTS = defaults();
     private static volatile Settings current = parse(new YamlConfiguration(), Runtime.getRuntime().availableProcessors(), false, ignored -> {});
     private static Settings diskSettings = current;
@@ -45,6 +46,8 @@ public final class ExperimentalConfig {
         result.put(GURU, false);
         result.put(AFFINITY, List.of());
         result.put(WORLD + "enable", false);
+        result.put(WORLD + "active-worlds", false);
+        result.put(WORLD + "disable-world-time-packet-reuse", false);
         result.put(WORLD + "thread-count", 4);
         result.put(WORLD + "log-container-creation-stacktraces", false);
         result.put(WORLD + "disable-hard-throw", false);
@@ -67,13 +70,28 @@ public final class ExperimentalConfig {
     }
 
     public record World(boolean requested, boolean enabled, int threadCount, boolean logContainerCreationStacktraces,
-                        boolean usePerWorldTpsBar, boolean showTpsOfServerInsteadOfWorld) {}
-    public record Sensors(boolean enabled, int maxThreads, List<Integer> affinity) {}
+                        boolean usePerWorldTpsBar, boolean showTpsOfServerInsteadOfWorld, boolean activeWorlds, boolean disableWorldTimePacketReuse) {
+        public World(boolean requested, boolean enabled, int threads, boolean log, boolean bar, boolean global, boolean active) {
+            this(requested, enabled, threads, log, bar, global, active, false);
+        }
+        public World(boolean requested, boolean enabled, int threads, boolean log, boolean bar, boolean global) {
+            this(requested, enabled, threads, log, bar, global, false);
+        }
+    }
+    public record Sensors(boolean enabled, int maxThreads, List<Integer> affinity) {
+        public Sensors {
+            affinity = List.copyOf(affinity);
+        }
+    }
     public record Culling(boolean enabled, int threads, int checkIntervalMs, int maxTraceDistance,
                           double forceVisibleRadius, long visibilityTimeoutMs, double aabbExpansion,
                           int boundingBoxLimit, boolean cullPlayers, boolean skipMarkerArmorStands,
                           List<String> skippedEntityTypes) {}
-    public record Settings(World world, Sensors sensors, Culling culling) {}
+    public record Settings(World world, Sensors sensors, Culling culling, boolean autoThreadAllocation, boolean guruMode) {
+        public Settings(World world, Sensors sensors, Culling culling) {
+            this(world, sensors, culling, false, false);
+        }
+    }
 
     public static Settings current() {
         return current;
@@ -96,11 +114,11 @@ public final class ExperimentalConfig {
             }
             current = parsed;
             if (parsed.world().enabled()) {
-                LeavesLogger.LOGGER.warn("{}: experimental parallel world ticking requested. Only eligible worlds use workers; all other ticks remain serial.", path);
+                LeavesLogger.LOGGER.warn("{}: experimental parallel world ticking requested. Full active-world ticks: {}. Validate plugins and transfers on a copy before enabling this mode.", path, parsed.world().activeWorlds());
             }
-            LeavesLogger.LOGGER.info("{}: world ticking requested={}, config accepted={}, configured workers={}; sensors requested={}, enabled={}, threads={}; culling requested={}, enabled={}, threads={}", path,
-                values.get(WORLD + "enable"), parsed.world().enabled(), parsed.world().threadCount(),
-                values.get(SENSORS + "enable"), parsed.sensors().enabled(), parsed.sensors().maxThreads(),
+            LeavesLogger.LOGGER.info("{}: SnowBall world ticking (not region ticking) auto={}, requested={}, config accepted={}, workers={}; sensors requested={}, enabled={}, threads={}, guru={}, worker affinity request={}; culling requested={}, enabled={}, threads={}", path,
+                parsed.autoThreadAllocation(), parsed.world().requested(), parsed.world().enabled(), parsed.world().threadCount(),
+                values.get(SENSORS + "enable"), parsed.sensors().enabled(), parsed.sensors().maxThreads(), parsed.guruMode(), parsed.sensors().affinity(),
                 values.get(CULLING + "enabled"), parsed.culling().enabled(), parsed.culling().threads());
         } catch (IOException | InvalidConfigurationException e) {
             LeavesLogger.LOGGER.warn("Cannot read {}; {}: {}", path, reload ? "keeping startup settings" : "experimental features remain disabled", e.getMessage());
@@ -137,6 +155,7 @@ public final class ExperimentalConfig {
     }
 
     public static List<String> valueSuggestions(String key) {
+        if ((WORLD + "disable-hard-throw").equals(key)) return List.of("false");
         return DEFAULTS.get(key) instanceof Boolean ? List.of("true", "false") : List.of();
     }
 
@@ -148,6 +167,7 @@ public final class ExperimentalConfig {
         String result = String.valueOf(active);
         if (!java.util.Objects.equals(active, next)) result += " (" + next + " after restart)";
         if (!sameValue(next, saved)) result += " [saved: " + saved + "]";
+        if (AFFINITY.equals(key) && !current.sensors().affinity().isEmpty()) result += " [request only; see worker logs for binding]";
         return result;
     }
 
@@ -164,9 +184,13 @@ public final class ExperimentalConfig {
 
     private static Object effectiveValue(Settings settings, String key) {
         return switch (key) {
-            case AUTO, GURU, WORLD + "disable-hard-throw" -> false; // unsupported or reserved
+            case AUTO -> settings.autoThreadAllocation();
+            case GURU -> settings.guruMode();
+            case WORLD + "disable-hard-throw" -> false;
             case AFFINITY -> settings.sensors().affinity();
             case WORLD + "enable" -> settings.world().enabled();
+            case WORLD + "active-worlds" -> settings.world().activeWorlds();
+            case WORLD + "disable-world-time-packet-reuse" -> settings.world().disableWorldTimePacketReuse();
             case WORLD + "thread-count" -> settings.world().threadCount();
             case WORLD + "log-container-creation-stacktraces" -> settings.world().logContainerCreationStacktraces();
             case WORLD + "use-per-world-tps-bar" -> settings.world().usePerWorldTpsBar();
@@ -206,7 +230,9 @@ public final class ExperimentalConfig {
         List<String> violations = new java.util.ArrayList<>();
         YamlConfiguration probe = new YamlConfiguration();
         probe.set(key, candidate);
-        parse(probe, Runtime.getRuntime().availableProcessors(), Boolean.getBoolean("divinemc.async.guru"), violations::add);
+        // An inactive JVM gate or a CPU budget is not a syntax error. Allow staging settings in any order.
+        parse(probe, Runtime.getRuntime().availableProcessors(), Boolean.getBoolean("divinemc.async.guru"),
+            id -> true, ignored -> {}, violations::add);
         if (!violations.isEmpty()) throw new IllegalArgumentException(String.join("; ", violations));
         List<String> comments = yaml.getComments(key);
         List<String> inline = yaml.getInlineComments(key);
@@ -246,31 +272,52 @@ public final class ExperimentalConfig {
     }
 
     static Settings parse(YamlConfiguration yaml, int processors, boolean guruProperty, Predicate<String> knownEntity, Consumer<String> warn) {
-        Reader world = new Reader(yaml, warn);
+        return parse(yaml, processors, guruProperty, knownEntity, warn, warn);
+    }
+
+    private static Settings parse(YamlConfiguration yaml, int processors, boolean guruProperty, Predicate<String> knownEntity,
+                                  Consumer<String> warn, Consumer<String> invalid) {
+        Reader world = new Reader(yaml, invalid);
         boolean worldEnabled = world.bool(WORLD + "enable");
-        int worldThreads = world.integer(WORLD + "thread-count", 1, MAX_WORKERS);
+        boolean activeWorlds = world.bool(WORLD + "active-worlds");
+        boolean disableReuse = world.bool(WORLD + "disable-world-time-packet-reuse");
+        int worldThreads = world.integer(WORLD + "thread-count", 1, Integer.MAX_VALUE);
+        boolean auto = world.bool(AUTO);
+        if (auto && processors < 6) {
+            warn.accept(AUTO + ": fewer than 6 available CPUs; using manual world settings");
+            auto = false;
+        }
+        if (auto) {
+            worldEnabled = true;
+            worldThreads = processors <= 8 ? 2 : processors <= 11 ? 3 : processors <= 15 ? 4 : 5;
+        } else if (worldThreads > MAX_WORLD_WORKERS) {
+            warn.accept(WORLD + "thread-count: limiting world workers to " + MAX_WORLD_WORKERS);
+            worldThreads = MAX_WORLD_WORKERS;
+        } else if (worldEnabled && worldThreads == 1) {
+            warn.accept(WORLD + "thread-count: one worker leaves world ticking serial");
+        }
         boolean log = world.bool(WORLD + "log-container-creation-stacktraces");
         boolean tps = world.bool(WORLD + "use-per-world-tps-bar");
         boolean globalTps = world.bool(WORLD + "show-tps-of-server-instead-of-world");
-        if (world.bool(AUTO)) world.invalid(AUTO, "requires regionized chunk ticking, which is not part of this port");
         if (world.bool(WORLD + "disable-hard-throw")) world.invalid(WORLD + "disable-hard-throw", "disabling world ownership assertions is not supported");
 
-        Reader sensing = new Reader(yaml, warn);
+        Reader sensing = new Reader(yaml, invalid);
         boolean sensorEnabled = sensing.bool(SENSORS + "enable");
         int sensorThreads = sensing.integer(SENSORS + "max-threads", Integer.MIN_VALUE, MAX_WORKERS);
-        boolean guru = sensing.bool(GURU);
+        Reader tuning = new Reader(yaml, invalid);
+        boolean guru = tuning.bool(GURU);
+        if (guru && !guruProperty) warn.accept(GURU + ": requires -Ddivinemc.async.guru=true");
+        guru &= guruProperty;
         TreeSet<Integer> cores = new TreeSet<>();
-        for (Object core : sensing.list(AFFINITY)) {
-            if (core instanceof Integer number && number >= 0) cores.add(number);
-            else sensing.invalid(AFFINITY, "expected nonnegative CPU indices");
+        for (Object core : tuning.list(AFFINITY)) {
+            if (core instanceof Integer number && number >= 0 && number < SensorAffinity.CPU_LIMIT) cores.add(number);
+            else tuning.invalid(AFFINITY, "expected CPU indices in [0, " + (SensorAffinity.CPU_LIMIT - 1) + "]; ignoring affinity");
         }
-        if (!cores.isEmpty()) {
-            if (guru && guruProperty) sensing.invalid(AFFINITY, "CPU affinity is not supported by this port");
-            else warn.accept(AFFINITY + ": ignored without both " + GURU + " and -Ddivinemc.async.guru=true");
-        }
+        if (!cores.isEmpty() && !guru) warn.accept(AFFINITY + ": ignored without both " + GURU + " and -Ddivinemc.async.guru=true");
+        if (!guru || !tuning.valid) cores.clear();
         sensorThreads = sensorThreads > 0 ? sensorThreads : sensorThreads == 0 ? Math.max(1, processors / 4) : Math.max(1, processors + sensorThreads);
 
-        Reader ray = new Reader(yaml, warn);
+        Reader ray = new Reader(yaml, invalid);
         boolean cull = ray.bool(CULLING + "enabled");
         int cullThreads = ray.integer(CULLING + "threads", Integer.MIN_VALUE, MAX_WORKERS);
         int interval = Math.max(10, ray.integer(CULLING + "check-interval-ms", 0, Integer.MAX_VALUE));
@@ -297,10 +344,11 @@ public final class ExperimentalConfig {
                 skipped.add(id);
             }
         }
-        return new Settings(new World(worldEnabled, worldEnabled && world.valid, worldThreads, log, tps, globalTps),
-            new Sensors(sensorEnabled && sensing.valid, Math.min(MAX_WORKERS, sensorThreads), List.of()),
+        boolean accepted = worldEnabled && world.valid && worldThreads > 1;
+        return new Settings(new World(worldEnabled, accepted, worldThreads, log, tps, globalTps, accepted && activeWorlds, disableReuse),
+            new Sensors(sensorEnabled && sensing.valid, Math.min(MAX_WORKERS, sensorThreads), List.copyOf(cores)),
             new Culling(cull && ray.valid, cullThreads > 0 ? cullThreads : Math.clamp(processors / 8, 1, 4), interval,
-                distance, radius, visible, expansion, box, players, markers, List.copyOf(skipped)));
+                distance, radius, visible, expansion, box, players, markers, List.copyOf(skipped)), auto && world.valid, guru);
     }
 
     private static final class Reader {

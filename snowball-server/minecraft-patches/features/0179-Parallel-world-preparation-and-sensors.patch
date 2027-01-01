@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 19:10:00 +0800
+Subject: [PATCH] Schedule parallel world preparation and optimize player sensors
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index c23ffa8..448e24a 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1011,7 +1011,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 return null;
+             }
+             if (this.naturalSpawnCountExecutor == null) {
+-                this.naturalSpawnCountExecutor = org.snowballmc.snowball.util.NaturalSpawnCountPipeline.newExecutor();
++                this.naturalSpawnCountExecutor = org.snowballmc.snowball.util.NaturalSpawnCountPipeline.newExecutor(this.snowball$parallelWorldTickPilot ? this.snowball$worldTickWorkerCount : 1);
+             }
+             return this.naturalSpawnCountExecutor;
+         }
+@@ -1909,8 +1909,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         if (!config.enabled()) {
+             return;
+         }
+-        if (!this.isDedicatedServer() || this.server.getPluginManager().getPlugins().length != 0) {
+-            this.snowball$worldTickStatus("inactive: requires a dedicated server with no loaded plugins");
++        if (!this.isDedicatedServer()) {
++            this.snowball$worldTickStatus("inactive: requires a dedicated server");
+             return;
+         }
+         this.snowball$worldTickWorkerCount = Math.min(config.threadCount(), ParallelWorldTicker.MAX_WORLDS);
+@@ -1931,7 +1931,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private void snowball$worldTickStatus(final String state) {
+         if (!state.equals(this.snowball$worldTickState)) {
+             this.snowball$worldTickState = state;
+-            LOGGER.info("Parallel world tick pilot opted in, {}", state);
++            LOGGER.info("Parallel deadline preparation enabled; full-world ticking {}", state);
+         }
+     }
+ 
+@@ -1948,8 +1948,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             && level.getRaids().raidMap.isEmpty()
+             && level.moonrise$getEntityLookup().getEntityCount() == 0
+             && level.blockEntityTickers.isEmpty()
+-            && level.getBlockTicks().count() == 0 && level.getFluidTicks().count() == 0
+-            && level.getChunkSource().snowball$isParallelTickIdle();
++            && level.getChunkSource().snowball$isParallelTickIdle()
++            && level.getBlockTicks().count() == 0 && level.getFluidTicks().count() == 0;
++    }
++
++    private boolean snowball$loggedPreparation;
++
++    private ParallelWorldTicker<ServerLevel> snowball$workers() {
++        if (this.snowball$worldTicker == null) {
++            final java.util.concurrent.atomic.AtomicInteger id = new java.util.concurrent.atomic.AtomicInteger();
++            this.snowball$worldTicker = new ParallelWorldTicker<>(this.snowball$worldTickWorkerCount, task ->
++                new TickThread.WorldTickThread(task, "SnowBall World Tick Worker #" + id.incrementAndGet()));
++        }
++        return this.snowball$worldTicker;
+     }
+ 
+     private void snowball$tickLevels(final BooleanSupplier haveTime, final ProfilerFiller profiler) {
+@@ -1960,6 +1971,30 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             return;
+         }
+ 
++        // Main-thread game logic is quiescent until every plan is complete. No chunk lookup,
++        // event or tick predicate runs on these workers. Later serial callbacks may invalidate plans.
++        if (this.levels.size() > 1 && this.tickRateManager.runsNormally()) {
++            List<ServerLevel> jobs = null;
++            for (final ServerLevel level : this.getAllLevels()) {
++                if (level.snowball$needsTickPreparation()) {
++                    if (jobs == null) jobs = new ArrayList<>();
++                    jobs.add(level);
++                }
++            }
++            if (jobs != null && jobs.size() > 1) {
++                profiler.push("parallelScheduledTickPreparation");
++                try {
++                    this.snowball$workers().tickBatches(jobs, ServerLevel::snowball$prepareScheduledTicks);
++                    if (!this.snowball$loggedPreparation) {
++                        LOGGER.info("Parallel scheduled tick preparation active for {} worlds (limit {} workers)", jobs.size(), this.snowball$worldTickWorkerCount);
++                        this.snowball$loggedPreparation = true;
++                    }
++                } finally {
++                    profiler.pop();
++                }
++            }
++        }
++
+         String blocked = null;
+         if (this.server.getPluginManager().getPlugins().length != 0) {
+             blocked = "inactive: plugins are loaded";
+@@ -1967,8 +2002,6 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             blocked = "inactive: players, bots, or debug subscribers are present";
+         } else if (org.snowballmc.snowball.LeavesConfig.modify.elytraAeronautics.enableNoChunkLoad) {
+             blocked = "inactive: elytra-aeronautics can tick detached entities";
+-        } else if (this.levels.size() > ParallelWorldTicker.MAX_WORLDS) {
+-            blocked = "inactive: too many loaded worlds (limit " + ParallelWorldTicker.MAX_WORLDS + ")";
+         }
+         if (blocked != null) {
+             this.snowball$worldTickStatus(blocked);
+@@ -1984,24 +2017,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             int end = start;
+             // Keep serial worlds in their original positions and recheck after ticking one. A
+             // preceding serial level may have changed the state of the next world.
+-            while (this.running && end < levels.size() && this.snowball$isParallelWorldTickCandidate(levels.get(end))) {
++            while (this.running && end < levels.size() && end - start < ParallelWorldTicker.MAX_WORLDS && this.snowball$isParallelWorldTickCandidate(levels.get(end))) {
+                 ++end;
+             }
+             if (end - start < 2) {
+                 this.snowball$tickLevel(levels.get(start++), haveTime, profiler);
+                 continue;
+             }
+-            if (this.snowball$worldTicker == null) {
+-                final java.util.concurrent.atomic.AtomicInteger workerId = new java.util.concurrent.atomic.AtomicInteger();
+-                this.snowball$worldTicker = new ParallelWorldTicker<>(this.snowball$worldTickWorkerCount, runnable ->
+-                    new TickThread.WorldTickThread(runnable, "SnowBall World Tick Worker #" + workerId.incrementAndGet()));
+-            }
+             final List<ServerLevel> batch = levels.subList(start, end);
+             this.snowball$worldTickStatus("active: up to " + this.snowball$worldTickWorkerCount + " workers for verified idle worlds; other worlds remain serial");
+             final boolean budget = haveTime.getAsBoolean(); // snapshot the coordinator's tick-time budget
+             profiler.push("parallelWorldBarrier");
+             try {
+-                this.snowball$worldTicker.tick(batch, level -> this.snowball$tickLevel(level, () -> budget, Profiler.get()));
++                this.snowball$workers().tick(batch, level -> this.snowball$tickLevel(level, () -> budget, Profiler.get()));
+             } finally {
+                 profiler.pop();
+             }
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 9cae42d..c4ed5de 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -806,6 +806,19 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         return previous;
+     }
+ 
++    public boolean snowball$needsTickPreparation() {
++        if (this.isDebug() || this.handlingTick) return false;
++        final long tick = this.getGameTime() + (this.tickTime ? 1L : 0L);
++        return this.blockTicks.snowball$needsPreparation(tick) || this.fluidTicks.snowball$needsPreparation(tick);
++    }
++
++    public void snowball$prepareScheduledTicks() {
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Preparing a foreign world's scheduled ticks");
++        final long tick = this.getGameTime() + (this.tickTime ? 1L : 0L);
++        this.blockTicks.snowball$prepare(tick);
++        this.fluidTicks.snowball$prepare(tick);
++    }
++
+     public void tick(final BooleanSupplier haveTime) {
+         final boolean samplePacing = org.snowballmc.snowball.experimental.world.WorldTpsBar.samplesWorlds(); // SnowBall - experimental TPS bar
+         final long pacingStart = samplePacing ? net.minecraft.util.Util.getNanos() : 0L; // SnowBall - experimental TPS bar
+diff --git a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+index 22f58ba..1327940 100644
+--- a/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/PlayerSensor.java
+@@ -30,8 +30,10 @@ public class PlayerSensor extends Sensor<LivingEntity> {
+             .stream()
+             .filter(EntitySelector.NO_SPECTATORS)
+             .filter(player -> body.closerThan(player, this.getFollowDistance(body)))
+-            .sorted(Comparator.comparingDouble(body::distanceToSqr))
+-            .collect(Collectors.toList());
++            .collect(Collectors.toCollection(java.util.ArrayList::new));
++        if (this.getClass() != PlayerSensor.class || !org.snowballmc.snowball.experimental.sensors.SensorDistanceSort.trySort(level, body, players)) {
++            players.sort(Comparator.comparingDouble(body::distanceToSqr));
++        }
+         Brain<?> brain = body.getBrain();
+         brain.setMemory(MemoryModuleType.NEAREST_PLAYERS, players);
+         List<Player> visiblePlayers = players.stream().filter(livingEntity -> isEntityTargetable(level, body, livingEntity)).collect(Collectors.toList());
+diff --git a/net/minecraft/world/entity/ai/sensing/TemptingSensor.java b/net/minecraft/world/entity/ai/sensing/TemptingSensor.java
+index f0dc423..155ba5a 100644
+--- a/net/minecraft/world/entity/ai/sensing/TemptingSensor.java
++++ b/net/minecraft/world/entity/ai/sensing/TemptingSensor.java
+@@ -2,11 +2,9 @@ package net.minecraft.world.entity.ai.sensing;
+ 
+ import com.google.common.collect.ImmutableSet;
+ import java.util.Comparator;
+-import java.util.List;
+ import java.util.Set;
+ import java.util.function.BiPredicate;
+ import java.util.function.Predicate;
+-import java.util.stream.Collectors;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.entity.EntitySelector;
+ import net.minecraft.world.entity.PathfinderMob;
+@@ -38,16 +36,15 @@ public class TemptingSensor extends Sensor<PathfinderMob> {
+     protected void doTick(final ServerLevel level, final PathfinderMob body) {
+         Brain<?> brain = body.getBrain();
+         TargetingConditions targeting = TEMPT_TARGETING.copy().range((float)body.getAttributeValue(Attributes.TEMPT_RANGE));
+-        List<Player> players = level.players()
++        Player player = level.players()
+             .stream()
+             .filter(EntitySelector.NO_SPECTATORS)
+             .filter(playerx -> targeting.test(level, body, playerx))
+             .filter(p -> this.playerHoldingTemptation(body, p))
+             .filter(playerx -> !body.hasPassenger(playerx))
+-            .sorted(Comparator.comparingDouble(body::distanceToSqr))
+-            .collect(Collectors.toList());
+-        if (!players.isEmpty()) {
+-            Player player = players.get(0);
++            .min(Comparator.comparingDouble(body::distanceToSqr))
++            .orElse(null);
++        if (player != null) {
+             // CraftBukkit start
+             org.bukkit.event.entity.EntityTargetLivingEntityEvent event = org.bukkit.craftbukkit.event.CraftEventFactory.callEntityTargetLivingEvent(
+                 body, player, org.bukkit.event.entity.EntityTargetEvent.TargetReason.TEMPT

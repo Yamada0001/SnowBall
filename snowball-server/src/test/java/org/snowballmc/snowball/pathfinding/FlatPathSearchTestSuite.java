@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Suite
@@ -73,6 +75,26 @@ class FlatPathSearchTest {
             walkable[index(1, z)] = false;
         }
         assertNull(FlatPathSearch.search(new FlatPathSearch.Input(walkable, 5, 0, 0, 16, 256)));
+    }
+
+    @Test
+    void reusedWorkspaceResetsAfterEarlyExitAndInterruption() {
+        final boolean[] terrain = ground();
+        final var direct = new FlatPathSearch.Input(terrain, 4, 0, 0, 16, 256);
+        final var first = FlatPathSearch.search(direct);
+        final var expected = first.steps();
+        terrain[index(1, 0)] = false;
+        assertNull(FlatPathSearch.search(new FlatPathSearch.Input(terrain, 4, 0, 0, 16, 3)));
+        assertNotNull(FlatPathSearch.search(new FlatPathSearch.Input(terrain, -5, 3, 1, 16, 256)));
+        Thread.currentThread().interrupt();
+        try {
+            assertNull(FlatPathSearch.search(direct));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertArrayEquals(expected, FlatPathSearch.search(direct).steps());
+        assertArrayEquals(expected, first.steps());
     }
 
     @Test
@@ -148,6 +170,26 @@ class FlatPathSearchTest {
                 if (!flush) {
                     assertEquals(List.of("overflow/caller", "queued/worker"), order);
                 }
+            }
+        }
+    }
+
+    @Test
+    void shutdownDuringFlushCancelsDrainedTasksAndRejectsOverflow() {
+        final var release = new CountDownLatch(1);
+        final var waiting = new FutureTask<>(() -> true);
+        try (final ThreadPoolExecutor pool = PathSearchExecutor.createPool(1, 60, 2, true)) {
+            try {
+                pool.submit(() -> release.await(5, TimeUnit.SECONDS));
+                // The first drained task shuts down the pool while the second is off-queue.
+                pool.execute(pool::shutdownNow);
+                pool.execute(waiting);
+                assertThrows(RejectedExecutionException.class, () -> pool.execute(() -> {
+                    throw new AssertionError("Overflow ran after shutdown");
+                }));
+                assertTrue(waiting.isCancelled());
+            } finally {
+                release.countDown();
             }
         }
     }

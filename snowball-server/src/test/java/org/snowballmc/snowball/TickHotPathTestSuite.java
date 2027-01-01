@@ -29,6 +29,75 @@ public class TickHotPathTestSuite {
 }
 
 class TickHotPathTest {
+
+    @Test
+    void parallelDeadlinePlansRespectOwnerCallbacksInvalidationAndTimeChanges() {
+        Thread owner = Thread.currentThread();
+        var checks = new ArrayList<Long>();
+        var worlds = new ArrayList<LevelTicks<String>>();
+        for (int w = 0; w < 3; ++w) {
+            LevelTicks<String> queue = new LevelTicks<>(key -> {
+                assertEquals(owner, Thread.currentThread());
+                checks.add(key);
+                return true;
+            });
+            for (int i = 0; i < 4096; i++) {
+                if (i == 4095) assertEquals(false, queue.snowball$needsPreparation(5));
+                queue.addContainer(new ChunkPos(i, 0), new LevelChunkTicks<>());
+                queue.schedule(new ScheduledTick<>("t" + i, new BlockPos(i * 16, 0, 0), i < 20 ? 5 : 100, i));
+            }
+            assertEquals(true, queue.snowball$needsPreparation(5));
+            worlds.add(queue);
+        }
+        try (var ticker = new org.snowballmc.snowball.experimental.world.ParallelWorldTicker<LevelTicks<String>>(2, Thread::new)) {
+            ticker.tickBatches(worlds, queue -> queue.snowball$prepare(5));
+        }
+        assertEquals(List.of(), checks);
+        for (var queue : worlds) assertEquals(false, queue.snowball$needsPreparation(5));
+        worlds.get(0).tick(5, 1, (pos, type) -> {
+            events.add(type);
+            worlds.get(1).removeContainer(new ChunkPos(0, 0));
+            worlds.get(1).clearArea(new BoundingBox(new BlockPos(16, 0, 0)));
+            worlds.get(1).schedule(new ScheduledTick<>("new", new BlockPos(640, 1, 0), 5, TickPriority.HIGH, 88));
+        });
+        assertEquals(20, checks.size());
+        worlds.get(1).tick(5, 1, (pos, type) -> events.add(type));
+        worlds.get(2).tick(4, 20, (pos, type) -> events.add(type));
+        assertEquals(List.of("t0", "new"), events);
+        worlds.get(2).tick(100, 4096, (pos, type) -> events.add(type));
+        assertEquals(4098, events.size());
+        assertEquals(0, worlds.get(2).count());
+        assertEquals(4095, worlds.get(0).count());
+        assertEquals(4094, worlds.get(1).count());
+    }
+
+    @Test
+    void preparedAndSerialQueuesAgreeOnPriorityBudgetCheckOrderAndDenseOverflow() {
+        for (int due : new int[] {9, 33, 4096, 4097}) {
+            var expected = new ArrayList<String>();
+            var actual = new ArrayList<String>();
+            for (var trace : List.of(expected, actual)) {
+                AtomicBoolean ready = new AtomicBoolean();
+                LevelTicks<String> ticks = new LevelTicks<>(key -> {
+                    trace.add("?" + key);
+                    return ready.get() || (key & 3L) == 0L;
+                });
+                for (int i = 0; i < 5000; i++) {
+                    int x = i - 2100;
+                    ticks.addContainer(new ChunkPos(x, 0), new LevelChunkTicks<>());
+                    ticks.schedule(new ScheduledTick<>("t" + i, new BlockPos(x * 16, 0, 0), i < due ? 0 : 10, i % 7));
+                }
+                for (int time : new int[]{0, 1, 2, 3, 10}) {
+                    ready.set(time >= 3);
+                    if (trace == actual) ticks.snowball$prepare(time);
+                    ticks.tick(time, time < 2 ? 3 : 6000, (pos, type) -> trace.add(type));
+                }
+                assertEquals(0, ticks.count());
+            }
+            assertEquals(expected, actual);
+        }
+    }
+
     private final List<String> events = new ArrayList<>();
 
     @Test

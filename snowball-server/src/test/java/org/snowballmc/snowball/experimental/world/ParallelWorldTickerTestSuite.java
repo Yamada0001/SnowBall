@@ -24,6 +24,82 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Timeout(15)
 class ParallelWorldTickerTestSuite {
     @Test
+    void activeRoundsParkAllOwnersPreserveOrderAndDrainBeforeTheNextBatch() {
+        var worlds = java.util.stream.IntStream.range(0, 35).boxed().toList();
+        var commits = new ArrayList<Integer>();
+        var coordinator = Thread.currentThread();
+        var finished = new AtomicInteger();
+        try (var pool = new ParallelWorldTicker<Integer>(3, Thread::new)) {
+            var duplicate = new ArrayList<>(worlds);
+            duplicate.add(worlds.getFirst());
+            assertThrows(IllegalArgumentException.class, () -> AsyncWorldTicker.tick(pool, duplicate, commits::add));
+            assertTrue(commits.isEmpty());
+            AsyncWorldTicker.tick(pool, worlds, id -> {
+                assertTrue(AsyncWorldTicker.active(id));
+                assertEquals(id / 3 * 3, finished.get());
+                assertThrows(IllegalStateException.class, () -> AsyncWorldTicker.onCoordinator(-1, () -> {}));
+                AsyncWorldTicker.onCoordinator(id, () -> {
+                    assertSame(coordinator, Thread.currentThread());
+                    assertFalse(AsyncWorldTicker.active(id));
+                    commits.add(id);
+                });
+                assertEquals(Math.min(35, id / 3 * 3 + 3), commits.size());
+                finished.incrementAndGet();
+            });
+            assertEquals(worlds, commits);
+            assertEquals(35, finished.get());
+            pool.tick(worlds.subList(0, 3), world -> assertFalse(AsyncWorldTicker.active(world)));
+        }
+    }
+
+    @Test
+    void activeFailureReleasesPeersWithoutReplayOrFurtherCallbacks() {
+        for (int phase = 0; phase < 3; ++phase) {
+            final int step = phase;
+            var failure = new IllegalStateException("stage " + step);
+            var exits = new AtomicInteger();
+            var commits = new ArrayList<Integer>();
+            try (var pool = new ParallelWorldTicker<Integer>(2, Thread::new)) {
+                var actual = assertThrows(IllegalStateException.class, () -> AsyncWorldTicker.tick(pool, List.of(1, 2, 3), id -> {
+                    try {
+                        if (id == 1 && step == 0) throw failure;
+                        AsyncWorldTicker.onCoordinator(id, () -> {
+                            commits.add(id);
+                            if (id == 1 && step == 1) throw failure;
+                        });
+                        if (id == 1 && step == 2) throw failure;
+                    } finally {
+                        exits.incrementAndGet();
+                    }
+                }));
+                assertSame(failure, actual);
+                assertEquals(2, exits.get());
+                assertEquals(List.of(1, 2).subList(0, step), commits);
+                assertThrows(IllegalStateException.class, () -> AsyncWorldTicker.tick(pool, List.of(4), commits::add));
+            }
+        }
+    }
+
+    @Test
+    void activeSubmissionFailureReleasesAlreadyParkedOwner() {
+        var exits = new AtomicInteger();
+        var count = new AtomicInteger();
+        try (var pool = new ParallelWorldTicker<Integer>(2, task -> {
+            if (count.incrementAndGet() == 2) throw new RejectedExecutionException();
+            return new Thread(task);
+        })) {
+            assertThrows(RejectedExecutionException.class, () -> AsyncWorldTicker.tick(pool, List.of(1, 2), id -> {
+                try {
+                    AsyncWorldTicker.onCoordinator(id, () -> { throw new AssertionError(); });
+                } finally {
+                    exits.incrementAndGet();
+                }
+            }));
+            assertEquals(1, exits.get());
+        }
+    }
+
+    @Test
     void runsWorldsConcurrentlyWithExclusiveIdentityAndReusesFixedWorkers() {
         record World(String name) {}
         World first = new World("same");
@@ -143,6 +219,38 @@ class ParallelWorldTickerTestSuite {
                 () -> pool.tick(Collections.nCopies(ParallelWorldTicker.MAX_WORLDS + 1, world), ignored -> {}));
         }
         assertTrue(created.isEmpty());
+    }
+
+    @Test
+    void batchesAreBoundedAndRejectRepeatedWorldAcrossBoundariesBeforeDispatch() {
+        var worlds = new ArrayList<Object>();
+        for (int i = 0; i < 35; i++) worlds.add(new Object());
+        var visits = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        try (var pool = new ParallelWorldTicker<Object>(3, Thread::new)) {
+            worlds.add(worlds.getFirst());
+            assertThrows(IllegalArgumentException.class, () -> pool.tickBatches(worlds, visits::add));
+            assertTrue(visits.isEmpty());
+            worlds.removeLast();
+            pool.tickBatches(worlds, world -> {
+                assertTrue(ParallelWorldTicker.owns(world));
+                assertTrue(visits.add(world));
+                if (world == worlds.get(16)) assertTrue(visits.containsAll(worlds.subList(0, 16)));
+            });
+            assertEquals(worlds.size(), visits.size());
+        }
+    }
+
+    @Test
+    void failedBatchNeverAdmitsLaterWorlds() {
+        var worlds = java.util.stream.IntStream.range(0, 33).boxed().toList();
+        var later = new AtomicInteger();
+        try (var pool = new ParallelWorldTicker<Integer>(2, Thread::new)) {
+            assertThrows(IllegalStateException.class, () -> pool.tickBatches(worlds, world -> {
+                if (world >= 16) later.incrementAndGet();
+                if (world == 2) throw new IllegalStateException("abort");
+            }));
+            assertEquals(0, later.get());
+        }
     }
 
     private static ThreadFactory recordingFactory(List<Thread> created) {

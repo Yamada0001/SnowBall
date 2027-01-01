@@ -42,8 +42,35 @@ public final class ParallelWorldTicker<W> implements AutoCloseable {
         return world != null && OWNED_WORLD.get() == world;
     }
 
+    /** Validate the entire round before starting any batch. A failed barrier fences off all later batches. */
+    public void tickBatches(List<? extends W> worlds, Consumer<? super W> action) {
+        if (worlds.size() <= MAX_WORLDS) {
+            this.tick(worlds, action);
+            return;
+        }
+        this.checkCoordinator();
+        List<? extends W> snapshot = List.copyOf(worlds);
+        IdentityHashMap<W, Boolean> seen = new IdentityHashMap<>(snapshot.size());
+        for (W world : snapshot) {
+            if (seen.put(world, Boolean.TRUE) != null) {
+                throw new IllegalArgumentException("A world may tick only once per round");
+            }
+        }
+        for (int start = 0; start < snapshot.size(); start += MAX_WORLDS) {
+            this.tick(snapshot.subList(start, Math.min(start + MAX_WORLDS, snapshot.size())), action);
+        }
+    }
+
+    int parallelism() {
+        return this.workers.getCorePoolSize();
+    }
+
     /** Submit one round, then drain every accepted job before returning or propagating failure. */
     public void tick(List<? extends W> worlds, Consumer<? super W> tickWorld) {
+        this.tick(worlds, tickWorld, null);
+    }
+
+    void tick(List<? extends W> worlds, Consumer<? super W> tickWorld, List<AsyncWorldTicker.Slot> slots) {
         this.checkCoordinator();
         if (this.closed || this.failed || this.ticking) {
             throw new IllegalStateException("World tick pool is closed, failed, or already ticking");
@@ -67,10 +94,12 @@ public final class ParallelWorldTicker<W> implements AutoCloseable {
         try {
             try {
                 for (W world : snapshot) {
+                    var slot = slots == null ? null : slots.get(pending.size());
                     pending.add(this.workers.submit(() -> {
                         OWNED_WORLD.set(world);
                         try {
-                            tickWorld.accept(world);
+                            if (slot == null) tickWorld.accept(world);
+                            else slot.run(world, tickWorld);
                         } finally {
                             OWNED_WORLD.remove();
                         }
@@ -79,6 +108,7 @@ public final class ParallelWorldTicker<W> implements AutoCloseable {
             } catch (RuntimeException | Error submissionFailure) {
                 failures.add(submissionFailure);
             }
+            if (slots != null) AsyncWorldTicker.rendezvous(slots, pending.size(), failures);
             for (Future<?> result : pending) {
                 for (;;) {
                     try {

@@ -35,6 +35,33 @@ Download published builds from this repository's Releases tab. Start the distrib
 
 Back up the server before upgrading. Existing settings remain in `config/leaves.yml` and `config/SnowBall.yml`; keep both files. The `/leaves` command remains available for compatibility. Older server jars that only accept the previous release asset name need a manual first upgrade to a SnowBall jar.
 
+### Enable SIMD map color conversion (optional)
+
+Use a JDK 25 distribution that includes `jdk.incubator.vector`. Put `--add-modules=jdk.incubator.vector` **before** `-jar` and substitute your actual jar name:
+
+```bash
+java --add-modules=jdk.incubator.vector -jar SnowBall-26.3-278-WorldTick.jar --nogui
+```
+
+`WARNING: Using incubator modules: jdk.incubator.vector` is expected. This accelerates bulk color matching in `MapPalette.imageToBytes` independently of world ticking. Omit the flag for scalar conversion. Plugin-provided color caches take precedence. Use `java --list-modules` to check module availability.
+
+### Full active-world ticks (experimental, off by default)
+
+**Upgrade note:** `active-worlds: true` now runs gameplay on world owners, not just preparation and cleanup. Turn it off before upgrading. Test plugins, transfers, saves and shutdown/restart on a copy before opting in. Merge these settings into the existing `async` section in `config/Experimental-SB.yml` and restart.
+
+```yaml
+async:
+  auto-thread-allocation: false
+  parallel-world-ticking:
+    enable: true
+    active-worlds: true
+    thread-count: 4
+    disable-hard-throw: false
+    disable-world-time-packet-reuse: false
+```
+
+At least two workers are required. Synchronous plugin callbacks and protected cross-world operations pause the batch and run on the server thread. Frequent handoffs can reduce throughput. Set `active-worlds` to `false` and restart to restore conservative scheduling. This is independent of SIMD.
+
 ## Plugin development
 
 The Gradle modules are `snowball-api` and `snowball-server`. If your plugin uses only Bukkit or Paper APIs, its imports do not change. If it uses the fork's old extension API, update its imports to `org.snowballmc.snowball` and rebuild it against SnowBall. Legacy extension API binaries are not automatically remapped.

@@ -14,6 +14,8 @@ public final class FlatPathSearch {
     private static final int[] DX = {0, 1, 0, -1};
     private static final int[] DZ = {-1, 0, 1, 0};
     private static final float DIAGONAL = (float) Math.sqrt(2.0);
+    // Rejection can also run a search on the caller. Never retain inputs or results here.
+    private static final ThreadLocal<Workspace> WORKSPACE = ThreadLocal.withInitial(Workspace::new);
 
     private FlatPathSearch() {
     }
@@ -48,16 +50,31 @@ public final class FlatPathSearch {
         }
     }
 
+    private static final class Workspace {
+        private final float[] walked = new float[CELLS];
+        private final float[] cost = new float[CELLS];
+        private final float[] heuristic = new float[CELLS];
+        private final float[] score = new float[CELLS];
+        private final boolean[] closed = new boolean[CELLS];
+        private final int[] previous = new int[CELLS];
+        private final Heap open = new Heap(this.score);
+    }
+
     // A failed, interrupted, or edge-truncated search never produces a partial replacement path.
     static Result search(final Input input) {
-        final float[] walked = new float[CELLS];
-        final float[] cost = new float[CELLS];
-        final float[] heuristic = new float[CELLS];
-        final float[] score = new float[CELLS];
-        final boolean[] closed = new boolean[CELLS];
-        final int[] previous = new int[CELLS];
-        Arrays.fill(previous, -1);
-        final Heap open = new Heap(score);
+        final Workspace workspace = WORKSPACE.get();
+        final float[] walked = workspace.walked;
+        final float[] cost = workspace.cost;
+        final float[] heuristic = workspace.heuristic;
+        final float[] score = workspace.score;
+        final boolean[] closed = workspace.closed;
+        final int[] previous = workspace.previous;
+        final Heap open = workspace.open;
+        // Reset membership even after early returns. Other nodes are initialized on insertion.
+        Arrays.fill(closed, false);
+        open.clear();
+        previous[START] = -1;
+        walked[START] = cost[START] = 0.0F;
         heuristic[START] = distance(0, 0, input.targetX, input.targetZ);
         score[START] = heuristic[START];
         open.put(START, score[START]);
@@ -144,6 +161,10 @@ public final class FlatPathSearch {
 
         private Heap(final float[] score) {
             this.score = Objects.requireNonNull(score);
+        }
+
+        private void clear() {
+            this.size = 0;
             Arrays.fill(this.indices, -1);
         }
 

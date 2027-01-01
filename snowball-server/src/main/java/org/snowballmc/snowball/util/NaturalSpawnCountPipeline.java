@@ -86,9 +86,16 @@ public final class NaturalSpawnCountPipeline {
     }
 
     public static ThreadPoolExecutor newExecutor() {
-        // One shared worker per server, with bounded backlog; saturation falls back synchronously.
-        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8),
-            Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false).name("SnowBall Mob Spawn Count").factory());
+        return newExecutor(1);
+    }
+
+    public static ThreadPoolExecutor newExecutor(final int worldWorkers) {
+        // At most one job per world. Keep the backlog bounded even on multi-world servers.
+        int threads = Math.clamp(worldWorkers, 1, 16);
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(threads, threads, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<>(8),
+            Thread.ofPlatform().daemon().inheritInheritableThreadLocals(false).name("SnowBall Mob Spawn Count #", 1).factory());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
     }
 
     /** One job per world. Never wait for a result or consume a result more than once. */

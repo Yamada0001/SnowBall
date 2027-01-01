@@ -1,0 +1,3050 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SnowBall Contributors <dev@snowballmc.org>
+Date: Fri, 1 Jan 2027 23:50:00 +0800
+Subject: [PATCH] Tick active worlds on exclusive owners
+
+Adapt OpenUniverseSpigot 6eb7d87 world ticking to Paper 26.3 ownership.
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index 6c97c5b..55a551c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -304,7 +304,9 @@ public final class RegionizedPlayerChunkLoader {
+     }
+ 
+     public void tick() {
+-        TickThread.ensureTickThread("Cannot tick player chunk loader async");
++        if (!org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(this.world)) {
++            TickThread.ensureTickThread("Cannot tick player chunk loader async");
++        }
+         long currTime = System.nanoTime();
+         for (final ServerPlayer player : new java.util.ArrayList<>(this.world.players())) {
+             final PlayerChunkLoaderData loader = ((ChunkSystemServerPlayer)player).moonrise$getChunkLoader();
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+index e9d3a2a..2030a1c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
+@@ -47,6 +47,7 @@ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import java.io.IOException;
+ import java.text.DecimalFormat;
+ import java.util.ArrayDeque;
+@@ -128,14 +129,14 @@ public final class ChunkHolderManager {
+             && this.autoSaveQueue.isEmpty() && BLOCK_TICKET_UPDATES.get() != Boolean.TRUE;
+     }
+ 
+-    private void snowball$requireNoWorldWorker(final String operation) {
+-        if (TickThread.isWorldTickThread()) {
++    private void snowball$checkWorldWorker(final String operation) {
++        if (TickThread.isWorldTickThread() && !AsyncWorldTicker.full(this.world)) {
+             TickThread.ensureTickThread(operation);
+         }
+     }
+ 
+     public boolean processTicketUpdates(final int chunkX, final int chunkZ) {
+-        this.snowball$requireNoWorldWorker("Cannot process chunk ticket updates from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot process chunk ticket updates from a world tick worker");
+         final int ticketShift = ThreadedTicketLevelPropagator.SECTION_SHIFT;
+         final int ticketMask = (1 << ticketShift) - 1;
+         final List<ChunkProgressionTask> scheduledTasks = new ArrayList<>();
+@@ -255,7 +256,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     public void autoSave() {
+-        this.snowball$requireNoWorldWorker("Cannot autosave chunks from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot autosave chunks from a world tick worker");
+         final List<NewChunkHolder> reschedule = new ArrayList<>();
+         final long currentTick = this.currentTick;
+         final long maxSaveTime = currentTick - Math.max(1L, PlatformHooks.get().configAutoSaveInterval(this.world));
+@@ -618,7 +619,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     <T> boolean addTicketAtLevel(final TicketType type, final long chunk, final int level, final T identifier, final boolean lock) {
+-        this.snowball$requireNoWorldWorker("Cannot add chunk tickets from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot add chunk tickets from a world tick worker");
+         final long removeDelay = type.timeout() <= 0 ? NO_TIMEOUT_MARKER : type.timeout();
+         if (level > MAX_TICKET_LEVEL) {
+             return false;
+@@ -699,7 +700,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     <T> boolean removeTicketAtLevel(final TicketType type, final long chunk, final int level, final T identifier, final boolean lock) {
+-        this.snowball$requireNoWorldWorker("Cannot remove chunk tickets from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot remove chunk tickets from a world tick worker");
+         if (level > MAX_TICKET_LEVEL) {
+             return false;
+         }
+@@ -845,7 +846,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     public void tick() {
+-        if (TickThread.isWorldTickThread()) {
++        if (TickThread.isWorldTickThread() && !AsyncWorldTicker.full(this.world)) {
+             // No expiry, propagation, or callback processing on the restricted pilot.
+             if (!this.snowball$isParallelTickIdle()) {
+                 throw new IllegalStateException("Chunk ticket state changed during idle world tick: " + this.world.dimension().identifier());
+@@ -1026,7 +1027,7 @@ public final class ChunkHolderManager {
+     // note: only call from the ChunkFullTask
+     // this allows us to avoid checking if the entity NBT is loaded which avoids entering the ticket/scheduling lock
+     public ChunkEntitySlices fullTaskLoadEntityChunk(final int chunkX, final int chunkZ) {
+-        this.snowball$requireNoWorldWorker("Cannot load chunk entities from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot load chunk entities from a world tick worker");
+         TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Cannot create entity chunk off-main");
+         ChunkEntitySlices ret;
+ 
+@@ -1048,7 +1049,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     public ChunkEntitySlices getOrCreateEntityChunk(final int chunkX, final int chunkZ, final boolean transientChunk) {
+-        this.snowball$requireNoWorldWorker("Cannot load chunk entities from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot load chunk entities from a world tick worker");
+         TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Cannot create entity chunk off-main");
+         ChunkEntitySlices ret;
+ 
+@@ -1130,7 +1131,7 @@ public final class ChunkHolderManager {
+     }
+ 
+     public PoiChunk loadPoiChunk(final int chunkX, final int chunkZ) {
+-        this.snowball$requireNoWorldWorker("Cannot load chunk POI data from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot load chunk POI data from a world tick worker");
+         TickThread.ensureTickThread(this.world, chunkX, chunkZ, "Cannot create poi chunk off-main");
+         PoiChunk ret;
+ 
+@@ -1199,7 +1200,7 @@ public final class ChunkHolderManager {
+         if (changedFullStatus.isEmpty()) {
+             return;
+         }
+-        if (!TickThread.isTickThread()) {
++        if (!TickThread.isTickThread() && !AsyncWorldTicker.full(this.world)) {
+             // These will be handled on the next ServerChunkCache$MainThreadExecutor#pollTask, as it runs the distance manager update
+             // which will invoke processTicketUpdates
+             this.offThreadPendingFullLoadUpdate.addAll(changedFullStatus);
+@@ -1221,7 +1222,9 @@ public final class ChunkHolderManager {
+ 
+     // note: never call while inside the chunk system, this will absolutely break everything
+     public void processUnloads() {
+-        TickThread.ensureTickThread("Cannot unload chunks off-main");
++        if (!AsyncWorldTicker.full(this.world)) {
++            TickThread.ensureTickThread("Cannot unload chunks off-main");
++        }
+ 
+         if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
+             throw new IllegalStateException("Cannot unload chunks recursively");
+@@ -1512,11 +1515,11 @@ public final class ChunkHolderManager {
+     }
+ 
+     public boolean processTicketUpdates() {
+-        this.snowball$requireNoWorldWorker("Cannot process chunk ticket updates from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot process chunk ticket updates from a world tick worker");
+         if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
+             throw new IllegalStateException("Cannot update ticket level while unloading chunks or updating entity manager");
+         }
+-        final boolean isTickThread = TickThread.isTickThread();
++        final boolean isTickThread = TickThread.isTickThread() || AsyncWorldTicker.full(this.world);
+ 
+         if (!PlatformHooks.get().allowAsyncTicketUpdates() && !isTickThread) {
+             TickThread.ensureTickThread("Cannot asynchronously process ticket updates");
+@@ -1582,6 +1585,11 @@ public final class ChunkHolderManager {
+             return ret;
+         }
+ 
++        // Full status transitions can run Bukkit chunk callbacks and block populators. Only
++        // hand off a nonempty batch, after ticket propagation released both area locks.
++        if (AsyncWorldTicker.full(this.world)) {
++            return AsyncWorldTicker.call(this::processPendingFullUpdate);
++        }
+         final List<NewChunkHolder> changedFullStatus = new ArrayList<>();
+ 
+         NewChunkHolder holder;
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+index 3e8a386..f74b495 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
+@@ -49,6 +49,7 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
+ import net.minecraft.world.level.chunk.status.ChunkStep;
+ import net.minecraft.world.phys.Vec3;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import java.io.File;
+ import java.time.LocalDateTime;
+ import java.time.format.DateTimeFormatter;
+@@ -326,6 +327,9 @@ public final class ChunkTaskScheduler {
+     }
+ 
+     public boolean executeMainThreadTask() {
++        if (AsyncWorldTicker.full(this.world)) {
++            return AsyncWorldTicker.call(this::executeMainThreadTask);
++        }
+         TickThread.ensureTickThread("Cannot execute main thread task off-main");
+         return this.mainThreadExecutor.executeTask();
+     }
+@@ -336,15 +340,19 @@ public final class ChunkTaskScheduler {
+         return this.mainThreadExecutor.getTotalTasksScheduled() != executed;
+     }
+ 
+-    private void snowball$requireNoWorldWorker(final String operation) {
+-        if (TickThread.isWorldTickThread()) {
++    private void snowball$checkWorldWorker(final String operation) {
++        if (TickThread.isWorldTickThread() && !AsyncWorldTicker.full(this.world)) {
+             TickThread.ensureTickThread(operation);
+         }
+     }
+ 
+     // run only tasks queued before this function was invoked
+     public void executeAllRecentlyQueuedMainThreadTasks() {
+-        this.snowball$requireNoWorldWorker("Cannot drain Moonrise chunk tasks from a world tick worker");
++        if (AsyncWorldTicker.full(this.world)) {
++            AsyncWorldTicker.run(this::executeAllRecentlyQueuedMainThreadTasks);
++            return;
++        }
++        this.snowball$checkWorldWorker("Cannot drain Moonrise chunk tasks from a world tick worker");
+         // note: order of retrieval is important to avoid race conditions
+         final long executed = this.mainThreadExecutor.getTotalTasksExecuted();
+         final long scheduled = this.mainThreadExecutor.getTotalTasksScheduled();
+@@ -366,25 +374,30 @@ public final class ChunkTaskScheduler {
+         this.chunkHolderManager.lowerPriority(x, z, priority);
+     }
+ 
++    // Check on the caller before a blocking handoff: the primary cannot see the worker's lock ownership.
++    public void snowball$checkLoadLocks(final int chunkX, final int chunkZ, final int accessRadius) {
++        if (this.chunkHolderManager.ticketLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
++            throw new IllegalStateException("Cannot schedule chunk load during ticket level update");
++        }
++        if (this.schedulingLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
++            throw new IllegalStateException("Cannot schedule chunk loading recursively");
++        }
++    }
++
+     public void scheduleTickingState(final int chunkX, final int chunkZ, final FullChunkStatus toStatus,
+                                      final boolean addTicket, final Priority priority,
+                                      final Consumer<LevelChunk> onComplete) {
+-        this.snowball$requireNoWorldWorker("Cannot schedule a chunk status change from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot schedule a chunk status change from a world tick worker");
+         final int radius = toStatus.ordinal() - 1; // 0 -> BORDER, 1 -> TICKING, 2 -> ENTITY_TICKING
+ 
+-        if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ, Math.max(0, radius))) {
++        if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ, Math.max(0, radius)) || ((addTicket || onComplete != null) && AsyncWorldTicker.full(this.world))) {
+             this.scheduleChunkTask(chunkX, chunkZ, () -> {
+                 ChunkTaskScheduler.this.scheduleTickingState(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
+             }, priority);
+             return;
+         }
+         final int accessRadius = getAccessRadius(toStatus);
+-        if (this.chunkHolderManager.ticketLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
+-            throw new IllegalStateException("Cannot schedule chunk load during ticket level update");
+-        }
+-        if (this.schedulingLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
+-            throw new IllegalStateException("Cannot schedule chunk loading recursively");
+-        }
++        this.snowball$checkLoadLocks(chunkX, chunkZ, accessRadius);
+ 
+         if (toStatus == FullChunkStatus.INACCESSIBLE) {
+             throw new IllegalArgumentException("Cannot wait for INACCESSIBLE status");
+@@ -530,12 +543,12 @@ public final class ChunkTaskScheduler {
+     // one main thread. On Folia, it is required that the non-full load can occur completely asynchronously to avoid deadlock
+     // between regions
+     public ChunkAccess syncLoadNonFull(final int chunkX, final int chunkZ, final ChunkStatus status) {
+-        this.snowball$requireNoWorldWorker("Cannot synchronously load a chunk from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot synchronously load a chunk from a world tick worker");
+         if (status == null || status.isOrAfter(ChunkStatus.FULL)) {
+             throw new IllegalArgumentException("Status: " + status);
+         }
+ 
+-        if (!TickThread.isTickThread()) {
++        if (!TickThread.isTickThread() && !AsyncWorldTicker.full(this.world)) {
+             return this.world.getChunkSource().getChunk(chunkX, chunkZ, status, true);
+         }
+ 
+@@ -544,6 +557,10 @@ public final class ChunkTaskScheduler {
+             return loaded;
+         }
+ 
++        if (AsyncWorldTicker.full(this.world)) {
++            this.snowball$checkLoadLocks(chunkX, chunkZ, getAccessRadius(status));
++            return AsyncWorldTicker.call(() -> this.syncLoadNonFull(chunkX, chunkZ, status));
++        }
+         if (this.hasShutdown()) {
+             throw new IllegalStateException(
+                 "Chunk system has shut down, cannot process chunk requests in world '" + ca.spottedleaf.moonrise.common.util.WorldUtil.getWorldName(this.world) + "' at "
+@@ -577,20 +594,17 @@ public final class ChunkTaskScheduler {
+ 
+     public void scheduleChunkLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus, final boolean addTicket,
+                                   final Priority priority, final Consumer<ChunkAccess> onComplete) {
+-        this.snowball$requireNoWorldWorker("Cannot schedule a chunk load from a world tick worker");
+-        if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
++        this.snowball$checkWorldWorker("Cannot schedule a chunk load from a world tick worker");
++        // Callbacks may run inline on a cache hit and ticket updates may run populators.
++        // Enqueue these requests without parking while the caller may hold a lock.
++        if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ) || ((addTicket || onComplete != null) && AsyncWorldTicker.full(this.world))) {
+             this.scheduleChunkTask(chunkX, chunkZ, () -> {
+                 ChunkTaskScheduler.this.scheduleChunkLoad(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
+             }, priority);
+             return;
+         }
+         final int accessRadius = getAccessRadius(toStatus);
+-        if (this.chunkHolderManager.ticketLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
+-            throw new IllegalStateException("Cannot schedule chunk load during ticket level update");
+-        }
+-        if (this.schedulingLockArea.isHeldByCurrentThread(chunkX, chunkZ, accessRadius)) {
+-            throw new IllegalStateException("Cannot schedule chunk loading recursively");
+-        }
++        this.snowball$checkLoadLocks(chunkX, chunkZ, accessRadius);
+ 
+         if (toStatus == ChunkStatus.FULL) {
+             this.scheduleTickingState(chunkX, chunkZ, FullChunkStatus.FULL, addTicket, priority, (Consumer)onComplete);
+@@ -839,7 +853,7 @@ public final class ChunkTaskScheduler {
+      */
+     @Deprecated
+     public PrioritisedExecutor.PrioritisedTask scheduleChunkTask(final Runnable run, final Priority priority) {
+-        this.snowball$requireNoWorldWorker("Cannot schedule a Moonrise chunk task from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot schedule a Moonrise chunk task from a world tick worker");
+         return this.mainThreadExecutor.queueTask(run, priority);
+     }
+ 
+@@ -849,7 +863,7 @@ public final class ChunkTaskScheduler {
+ 
+     public PrioritisedExecutor.PrioritisedTask createChunkTask(final int chunkX, final int chunkZ, final Runnable run,
+                                                                final Priority priority) {
+-        this.snowball$requireNoWorldWorker("Cannot create a Moonrise chunk task from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot create a Moonrise chunk task from a world tick worker");
+         return this.mainThreadExecutor.createTask(run, priority);
+     }
+ 
+@@ -859,7 +873,7 @@ public final class ChunkTaskScheduler {
+ 
+     public PrioritisedExecutor.PrioritisedTask scheduleChunkTask(final int chunkX, final int chunkZ, final Runnable run,
+                                                                  final Priority priority) {
+-        this.snowball$requireNoWorldWorker("Cannot schedule a Moonrise chunk task from a world tick worker");
++        this.snowball$checkWorldWorker("Cannot schedule a Moonrise chunk task from a world tick worker");
+         return this.mainThreadExecutor.queueTask(run, priority);
+     }
+ 
+diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
+index 829f768..5cf530c 100644
+--- a/io/papermc/paper/entity/activation/ActivationRange.java
++++ b/io/papermc/paper/entity/activation/ActivationRange.java
+@@ -81,7 +81,7 @@ public final class ActivationRange {
+         return -1;
+     }
+ 
+-    static AABB maxBB = new AABB(0, 0, 0, 0, 0, 0);
++    private static final int ACTIVATION_TYPES = ActivationType.values().length;
+ 
+     /**
+      * These entities are excluded from Activation range checks.
+@@ -142,6 +142,8 @@ public final class ActivationRange {
+         maxRange = Math.max(maxRange, villagerActivationRange);
+         maxRange = Math.min((world.spigotConfig.simulationDistance << 4) - 8, maxRange);
+ 
++        // One scratch array per scan, never shared through the activation type singletons.
++        final AABB[] bounds = new AABB[ACTIVATION_TYPES];
+         for (final Player player : world.players()) {
+             player.activatedTick = MinecraftServer.currentTick;
+             if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
+@@ -149,23 +151,24 @@ public final class ActivationRange {
+             }
+ 
+             final int worldHeight = world.getHeight();
+-            ActivationRange.maxBB = player.getBoundingBox().inflate(maxRange, worldHeight, maxRange);
+-            ActivationType.MISC.boundingBox = player.getBoundingBox().inflate(miscActivationRange, worldHeight, miscActivationRange);
+-            ActivationType.RAIDER.boundingBox = player.getBoundingBox().inflate(raiderActivationRange, worldHeight, raiderActivationRange);
+-            ActivationType.ANIMAL.boundingBox = player.getBoundingBox().inflate(animalActivationRange, worldHeight, animalActivationRange);
+-            ActivationType.MONSTER.boundingBox = player.getBoundingBox().inflate(monsterActivationRange, worldHeight, monsterActivationRange);
+-            ActivationType.WATER.boundingBox = player.getBoundingBox().inflate(waterActivationRange, worldHeight, waterActivationRange);
+-            ActivationType.FLYING_MONSTER.boundingBox = player.getBoundingBox().inflate(flyingActivationRange, worldHeight, flyingActivationRange);
+-            ActivationType.VILLAGER.boundingBox = player.getBoundingBox().inflate(villagerActivationRange, worldHeight, villagerActivationRange);
++            final AABB playerBox = player.getBoundingBox();
++            final AABB maxBB = playerBox.inflate(maxRange, worldHeight, maxRange);
++            bounds[ActivationType.MISC.ordinal()] = playerBox.inflate(miscActivationRange, worldHeight, miscActivationRange);
++            bounds[ActivationType.RAIDER.ordinal()] = playerBox.inflate(raiderActivationRange, worldHeight, raiderActivationRange);
++            bounds[ActivationType.ANIMAL.ordinal()] = playerBox.inflate(animalActivationRange, worldHeight, animalActivationRange);
++            bounds[ActivationType.MONSTER.ordinal()] = playerBox.inflate(monsterActivationRange, worldHeight, monsterActivationRange);
++            bounds[ActivationType.WATER.ordinal()] = playerBox.inflate(waterActivationRange, worldHeight, waterActivationRange);
++            bounds[ActivationType.FLYING_MONSTER.ordinal()] = playerBox.inflate(flyingActivationRange, worldHeight, flyingActivationRange);
++            bounds[ActivationType.VILLAGER.ordinal()] = playerBox.inflate(villagerActivationRange, worldHeight, villagerActivationRange);
+ 
+-            final List<Entity> entities = world.getEntities((Entity) null, ActivationRange.maxBB, e -> true);
++            final List<Entity> entities = world.getEntities((Entity) null, maxBB, e -> true);
+             final boolean tickMarkers = world.paperConfig().entities.markers.tick;
+             for (final Entity entity : entities) {
+                 if (!tickMarkers && entity instanceof Marker) {
+                     continue;
+                 }
+ 
+-                ActivationRange.activateEntity(entity);
++                ActivationRange.activateEntity(entity, bounds);
+             }
+         }
+     }
+@@ -175,13 +178,13 @@ public final class ActivationRange {
+      *
+      * @param entity
+      */
+-    private static void activateEntity(final Entity entity) {
++    private static void activateEntity(final Entity entity, final AABB[] bounds) {
+         if (MinecraftServer.currentTick > entity.activatedTick) {
+             if (entity.defaultActivationState) {
+                 entity.activatedTick = MinecraftServer.currentTick;
+                 return;
+             }
+-            if (entity.activationType.boundingBox.intersects(entity.getBoundingBox())) {
++            if (bounds[entity.activationType.ordinal()].intersects(entity.getBoundingBox())) {
+                 entity.activatedTick = MinecraftServer.currentTick;
+             }
+         }
+diff --git a/io/papermc/paper/world/MapDataCache.java b/io/papermc/paper/world/MapDataCache.java
+index 513c39c..4533fef 100644
+--- a/io/papermc/paper/world/MapDataCache.java
++++ b/io/papermc/paper/world/MapDataCache.java
+@@ -12,6 +12,7 @@ import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
+ import net.minecraft.world.level.storage.SavedDataStorage;
+ import org.bukkit.event.server.MapInitializeEvent;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ /**
+  * Unloads map data that is no longer used.
+@@ -57,6 +58,14 @@ public final class MapDataCache {
+     }
+ 
+     public @Nullable MapItemSavedData get(final MapId id) {
++        // SnowBall - never wait or publish an initialization on a parked worker. A listener may get the same map.
++        if (AsyncWorldTicker.isFullWorker()) {
++            final LoadedMap cached = this.loaded.get(id.id());
++            if (cached != null && cached.initialization == null && cached.markUsed()) {
++                return cached.data;
++            }
++            return AsyncWorldTicker.call(() -> this.get(id));
++        }
+         while (true) {
+             final LoadedMap map = this.getOrLoad(id);
+             map.awaitInitialized();
+@@ -70,6 +79,10 @@ public final class MapDataCache {
+ 
+     /** Sets the data of a new map and calls MapInitializeEvent for it. */
+     public void set(final MapId id, final MapItemSavedData data) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.set(id, data));
++            return;
++        }
+         data.id = id;
+         final LoadedMap map = new LoadedMap(data);
+         map.initialization = new Initialization(Thread.currentThread(), new Notifier(true));
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index f0fe5e2..62b9ca2 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -392,6 +392,10 @@ public class Commands {
+     }
+ 
+     public void performCommand(final ParseResults<CommandSourceStack> command, final String commandString, final boolean throwCommandError) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.performCommand(command, commandString, throwCommandError));
++            return;
++        }
+         org.spigotmc.AsyncCatcher.catchOp("Cannot perform command async");
+         // Paper end
+         CommandSourceStack sender = command.getContext().getSource();
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index ffea364..c82fd3f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -190,6 +190,7 @@ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ import ca.spottedleaf.moonrise.common.util.TickThread; // SnowBall - restricted world tick pilot
+ import org.snowballmc.snowball.experimental.ExperimentalConfig; // SnowBall - restricted world tick pilot
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import org.snowballmc.snowball.experimental.world.ParallelWorldTicker; // SnowBall - restricted world tick pilot
+ 
+ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTask> implements CommandSource, ServerInfo, ChunkIOErrorReporter, ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer { // Paper - rewrite chunk system
+@@ -268,6 +269,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private boolean snowball$parallelWorldTickPilot; // writes and off-thread reads guarded by stopLock
+     private int snowball$worldTickWorkerCount;
+     private boolean snowball$activeWorlds;
++    private boolean snowball$disableTimeReuse;
+     private @Nullable ParallelWorldTicker<ServerLevel> snowball$worldTicker;
+     private @Nullable String snowball$worldTickState;
+     // SnowBall end - restricted world tick pilot
+@@ -452,8 +454,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private static final long MAX_CHUNK_EXEC_TIME = 1000L; // 1us
+     private static final long TASK_EXECUTION_FAILURE_BACKOFF = 5L * 1000L; // 5us
+ 
+-    private long lastMidTickExecute;
+-    private long lastMidTickExecuteFailure;
++    private volatile long lastMidTickExecute;
++    private volatile long lastMidTickExecuteFailure;
+ 
+     private boolean tickMidTickTasks() {
+         // give all worlds a fair chance at by targeting them all.
+@@ -477,6 +479,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public final void moonrise$executeMidTickTasks() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.checkpoint();
++            long now = System.nanoTime();
++            if (now - this.lastMidTickExecute > CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME && now - this.lastMidTickExecuteFailure > TASK_EXECUTION_FAILURE_BACKOFF) {
++                AsyncWorldTicker.run(this::moonrise$executeMidTickTasks);
++            }
++            return;
++        }
+         if (Thread.currentThread() instanceof TickThread.WorldTickThread) { // SnowBall - restricted world tick pilot
+             throw new IllegalStateException("A world tick worker must not drain server-wide chunk tasks");
+         }
+@@ -515,6 +525,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     @Override
+     public final void moonrise$issueEmergencySave() {
++        if (this.snowball$activeWorlds && this.serverThread.isAlive() && Thread.currentThread() != this.serverThread) {
++            this.running = false;
++            LOGGER.warn("Emergency save deferred to server shutdown until world owners have stopped");
++            return;
++        }
+         LOGGER.warn("Performing emergency save...");
+         LOGGER.info("Saving all players...");
+         this.getPlayerList().saveAll();
+@@ -951,6 +966,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.saveAllChunks(silent, flush, force, false);
+     }
+     public boolean saveAllChunks(final boolean silent, final boolean flush, final boolean force, final boolean close) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.saveAllChunks(silent, flush, force, close));
++        }
++        if (this.snowball$activeWorlds && this.serverThread.isAlive() && Thread.currentThread() != this.serverThread) {
++            throw new IllegalStateException("Cannot save all worlds off the server thread");
++        }
+         // Paper end - add close param
+         this.saveGlobalData(flush); // Paper - move to saveGlobalData()
+         boolean result = false;
+@@ -1028,6 +1049,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     protected void snowball$notifyServerShuttingDown() {} // SnowBall - dedicated shutdown notification hook
+ 
+     protected void stopServer() {
++        if (AsyncWorldTicker.isCoordinating() || AsyncWorldTicker.isFullWorker()) {
++            this.running = false;
++            return; // The normal shutdown path joins the pool after the barrier.
++        }
+         if (Thread.currentThread() == this.serverThread) this.executeAllRecentInternalTasks(); // Paper - execute tasks on stop
+         // CraftBukkit start - prevent double stopping on multiple threads
+         synchronized (this.stopLock) {
+@@ -1850,7 +1875,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             profiler.pop();
+         }
+ 
+-        if (this.tickCount % 20 == 0) {
++        if (this.snowball$activeWorlds) {
++            this.snowball$syncWorldTimes();
++        } else if (this.tickCount % 20 == 0) {
+             profiler.push("timeSync");
+             this.forceGameTimeSynchronization();
+             profiler.pop();
+@@ -1925,9 +1952,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 return;
+             }
+             this.snowball$activeWorlds = config.activeWorlds();
++            this.snowball$disableTimeReuse = config.disableWorldTimePacketReuse();
+             this.snowball$parallelWorldTickPilot = true;
+         }
+-        this.snowball$worldTickStatus("inactive: waiting for a batch of at least two consecutive verified idle worlds");
++        this.snowball$worldTickStatus(this.snowball$activeWorlds ? "experimental: full world ticks enabled" : "inactive: waiting for a batch of at least two consecutive verified idle worlds");
+     }
+ 
+     private void snowball$worldTickStatus(final String state) {
+@@ -1973,9 +2001,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             return;
+         }
+ 
++        if (this.snowball$activeWorlds) {
++            final List<ServerLevel> active = new ArrayList<>();
++            for (ServerLevel level : this.getAllLevels()) {
++                if (!level.snowball$unloading && this.levels.get(level.dimension()) == level) active.add(level);
++            }
++            this.snowball$tickActive(active, haveTime, profiler);
++            return;
++        }
++
+         // Main-thread game logic is quiescent until every plan is complete. No chunk lookup,
+         // event or tick predicate runs on these workers. Later serial callbacks may invalidate plans.
+-        if (!this.snowball$activeWorlds && this.levels.size() > 1 && this.tickRateManager.runsNormally()) {
++        if (this.levels.size() > 1 && this.tickRateManager.runsNormally()) {
+             List<ServerLevel> jobs = null;
+             for (final ServerLevel level : this.getAllLevels()) {
+                 if (level.snowball$needsTickPreparation()) {
+@@ -2006,12 +2043,6 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             blocked = "inactive: elytra-aeronautics can tick detached entities";
+         }
+         if (blocked != null) {
+-            if (this.snowball$activeWorlds && this.levels.size() > 1) {
+-                final List<ServerLevel> active = new ArrayList<>();
+-                this.getAllLevels().forEach(active::add);
+-                this.snowball$tickActive(active, haveTime, profiler);
+-                return;
+-            }
+             this.snowball$worldTickStatus(blocked);
+             for (final ServerLevel level : this.getAllLevels()) {
+                 this.snowball$tickLevel(level, haveTime, profiler);
+@@ -2029,16 +2060,6 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 ++end;
+             }
+             if (end - start < 2) {
+-                if (this.snowball$activeWorlds && this.running) {
+-                    end = start + 1;
+-                    while (end < levels.size() && !this.snowball$isParallelWorldTickCandidate(levels.get(end))) ++end;
+-                    if (end - start > 1) {
+-                        this.snowball$tickActive(levels.subList(start, end), haveTime, profiler);
+-                        ranParallel = true;
+-                        start = end;
+-                        continue;
+-                    }
+-                }
+                 this.snowball$tickLevel(levels.get(start++), haveTime, profiler);
+                 continue;
+             }
+@@ -2060,15 +2081,41 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     private void snowball$tickActive(final List<ServerLevel> levels, final BooleanSupplier haveTime, final ProfilerFiller profiler) {
+-        this.snowball$worldTickStatus("restricted: cooperative active worlds; gameplay and Bukkit callbacks on the coordinator");
+-        profiler.push("cooperativeWorldBarrier");
++        this.snowball$worldTickStatus("active: complete world ticks on up to " + this.snowball$worldTickWorkerCount + " owners; synchronous callbacks on server thread");
++        final boolean gameEvents = org.bukkit.event.world.GenericGameEvent.getHandlerList().hasListeners();
++        final boolean physics = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length != 0;
++        final boolean movement = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length != 0;
++        for (ServerLevel level : levels) {
++            level.snowball$hasGameEventListeners = gameEvents;
++            level.hasPhysicsEvent = physics;
++            level.hasEntityMoveEvent = movement;
++            level.updateLagCompensationTick();
++        }
++        profiler.push("fullWorldBarrier");
+         try {
+-            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.tick(this.snowball$workers(), levels, level -> level.tick(haveTime));
++            AsyncWorldTicker.tickFull(this.snowball$workers(), levels, level -> this.snowball$tickLevel(level, haveTime, Profiler.get()));
+         } finally {
+             profiler.pop();
+         }
+     }
+ 
++    // 26.3 encodes paused/rate/partial ticks per clock. Reuse only the default relative view.
++    private void snowball$syncWorldTimes() {
++        for (ServerLevel level : this.getAllLevels()) {
++            if (level.snowball$unloading) continue;
++            ClientboundSetTimePacket shared = null;
++            for (ServerPlayer player : level.players()) {
++                if ((this.tickCount + player.getId()) % 20 != 0) continue;
++                if (!this.snowball$disableTimeReuse && player.relativeTime && player.timeOffset == 0L) {
++                    if (shared == null) shared = new ClientboundSetTimePacket(level.getGameTime(), level.clockManager().createFullSyncPacket(player).clockUpdates());
++                    player.connection.send(shared);
++                } else {
++                    player.connection.send(new ClientboundSetTimePacket(level.getGameTime(), level.clockManager().createFullSyncPacket(player).clockUpdates()));
++                }
++            }
++        }
++    }
++
+     private ReportedException snowball$worldTickException(final ServerLevel level, final Throwable failure) {
+         final CrashReport report = CrashReport.forThrowable(failure, "Exception ticking world");
+         level.fillReportDetails(report);
+@@ -2076,18 +2123,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     private void snowball$tickLevel(final ServerLevel level, final BooleanSupplier haveTime, final ProfilerFiller profiler) {
+-        this.snowball$tickLevel(level, haveTime, profiler, null);
+-    }
+-
+-    // A parked owner transfers its entire synchronous phase, including lag tracking and profiling.
+-    public void snowball$commitWorld(final ServerLevel level, final BooleanSupplier haveTime, final Runnable synchronousPhase) {
+-        this.snowball$tickLevel(level, haveTime, Profiler.get(), synchronousPhase);
+-    }
+-
+-    private void snowball$tickLevel(final ServerLevel level, final BooleanSupplier haveTime, final ProfilerFiller profiler, final @Nullable Runnable synchronousPhase) {
+-        level.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
+-        level.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - Add EntityMoveEvent
+-        level.updateLagCompensationTick(); // Paper - lag compensation
++        final boolean full = AsyncWorldTicker.full(level);
++        if (!full) {
++            level.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0;
++            level.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0;
++            level.updateLagCompensationTick();
++        }
+         profiler.push(() -> level + " " + level.dimension().identifier());
+         profiler.push("tick");
+ 
+@@ -2096,8 +2137,9 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             final ProfiledDuration worldTick = JvmProfiler.INSTANCE.onWorldTick(level.dimension(), this.tickCount);
+             boolean completed = false;
+             try {
+-                if (synchronousPhase == null) level.tick(haveTime);
+-                else synchronousPhase.run();
++                long start = full ? Util.getNanos() : 0L;
++                level.tick(haveTime);
++                if (full) level.snowball$recordFullTick(this.tickCount, Util.getNanos() - start);
+                 completed = true;
+             } finally {
+                 if (worldTick != null) {
+@@ -2107,6 +2149,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // SnowBall end - observe world tick time
+         // Leaves start - update suppression crash fix
+         } catch (org.snowballmc.snowball.util.UpdateSuppressionException exception) {
++            if (full) {
++                AsyncWorldTicker.run(() -> { exception.provideLevel(level); exception.consume(); });
++                return;
++            }
+             if (ParallelWorldTicker.owns(level)) {
+                 throw this.snowball$worldTickException(level, exception);
+             }
+@@ -2118,12 +2164,13 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 exception.consume();
+             }
+             // Leaves end - update suppression crash fix
++            if (full) throw AsyncWorldTicker.call(() -> this.snowball$worldTickException(level, t));
+             throw this.snowball$worldTickException(level, t);
++        } finally {
++            profiler.pop();
++            profiler.pop();
++            level.explosionDensityCache.clear();
+         }
+-
+-        profiler.pop();
+-        profiler.pop();
+-        level.explosionDensityCache.clear(); // Paper - Optimize explosions
+     }
+     // SnowBall end - restricted world tick pilot
+ 
+@@ -2178,6 +2225,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     // CraftBukkit start
+     public void addLevel(ServerLevel level) {
++        if (AsyncWorldTicker.inFullRound()) throw new IllegalStateException("Cannot change worlds during a parallel tick");
+         Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
+         Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
+         newLevels.put(level.dimension(), level);
+@@ -2185,6 +2233,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     public void removeLevel(ServerLevel level) {
++        if (AsyncWorldTicker.inFullRound()) throw new IllegalStateException("Cannot change worlds during a parallel tick");
+         Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
+         Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
+         newLevels.remove(level.dimension());
+@@ -3409,8 +3458,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             times = new long[length];
+         }
+ 
+-        void add(int index, long time) {
+-            times[index % times.length] = time;
++        public void add(int index, long time) {
++            times[Math.floorMod(index, times.length)] = time;
+         }
+ 
+         public long[] getTimes() {
+diff --git a/net/minecraft/server/ServerScoreboard.java b/net/minecraft/server/ServerScoreboard.java
+index 8d77fa3..1957e3a 100644
+--- a/net/minecraft/server/ServerScoreboard.java
++++ b/net/minecraft/server/ServerScoreboard.java
+@@ -23,6 +23,7 @@ import net.minecraft.world.scores.ScoreHolder;
+ import net.minecraft.world.scores.Scoreboard;
+ import net.minecraft.world.scores.ScoreboardSaveData;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class ServerScoreboard extends Scoreboard {
+     private final MinecraftServer server;
+@@ -34,6 +35,10 @@ public class ServerScoreboard extends Scoreboard {
+     }
+ 
+     public void load(final ScoreboardSaveData.Packed data) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.load(data));
++            return;
++        }
+         data.objectives().forEach(x$0 -> this.loadObjective(x$0));
+         data.scores().forEach(x$0 -> this.loadPlayerScore(x$0));
+         data.displaySlots().forEach((slot, name) -> {
+@@ -93,6 +98,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     @Override
+     public void setDisplayObjective(final DisplaySlot slot, final @Nullable Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setDisplayObjective(slot, objective));
++            return;
++        }
+         Objective old = this.getDisplayObjective(slot);
+         super.setDisplayObjective(slot, objective);
+         if (old != objective && old != null) {
+@@ -116,6 +125,9 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     @Override
+     public boolean addPlayerToTeam(final String player, final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.addPlayerToTeam(player, team));
++        }
+         if (super.addPlayerToTeam(player, team)) {
+             this.broadcastAll(ClientboundSetPlayerTeamPacket.createPlayerPacket(team, player, ClientboundSetPlayerTeamPacket.Action.ADD)); // CraftBukkit
+             this.updatePlayerWaypoint(player);
+@@ -128,6 +140,9 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     // Paper start - Multiple Entries with Scoreboards
+     public boolean addPlayersToTeam(java.util.Collection<String> players, PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.addPlayersToTeam(players, team));
++        }
+         boolean anyAdded = false;
+         for (String playerName : players) {
+             if (super.addPlayerToTeam(playerName, team)) {
+@@ -147,6 +162,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     @Override
+     public void removePlayerFromTeam(final String player, final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.removePlayerFromTeam(player, team));
++            return;
++        }
+         super.removePlayerFromTeam(player, team);
+         this.broadcastAll(ClientboundSetPlayerTeamPacket.createPlayerPacket(team, player, ClientboundSetPlayerTeamPacket.Action.REMOVE)); // CraftBukkit
+         this.updatePlayerWaypoint(player);
+@@ -155,6 +174,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     // Paper start - Multiple Entries with Scoreboards
+     public void removePlayersFromTeam(java.util.Collection<String> players, PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.removePlayersFromTeam(players, team));
++            return;
++        }
+         for (String playerName : players) {
+             super.removePlayerFromTeam(playerName, team);
+         }
+@@ -173,6 +196,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     @Override
+     public void onObjectiveChanged(final Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.onObjectiveChanged(objective));
++            return;
++        }
+         super.onObjectiveChanged(objective);
+         if (this.trackedObjectives.contains(objective)) {
+             this.broadcastAll(new ClientboundSetObjectivePacket(objective, ClientboundSetObjectivePacket.METHOD_CHANGE)); // CraftBukkit
+@@ -201,6 +228,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     @Override
+     public void onTeamChanged(final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.onTeamChanged(team));
++            return;
++        }
+         super.onTeamChanged(team);
+         this.broadcastAll(ClientboundSetPlayerTeamPacket.createAddOrModifyPacket(team, false)); // CraftBukkit
+         this.updateTeamWaypoints(team);
+@@ -221,6 +252,10 @@ public class ServerScoreboard extends Scoreboard {
+ 
+     public void storeToSaveDataIfDirty(final ScoreboardSaveData saveData) {
+         if (this.dirty) {
++            if (AsyncWorldTicker.isFullWorker()) {
++                AsyncWorldTicker.run(() -> this.storeToSaveDataIfDirty(saveData));
++                return;
++            }
+             this.dirty = false;
+             saveData.setData(this.store());
+         }
+@@ -248,6 +283,10 @@ public class ServerScoreboard extends Scoreboard {
+     }
+ 
+     public void startTrackingObjective(final Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.startTrackingObjective(objective));
++            return;
++        }
+         List<Packet<?>> packets = this.getStartTrackingPackets(objective);
+ 
+         for (ServerPlayer player : this.server.getPlayerList().realPlayers) { // Leaves - only real players
+@@ -274,6 +313,10 @@ public class ServerScoreboard extends Scoreboard {
+     }
+ 
+     public void stopTrackingObjective(final Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.stopTrackingObjective(objective));
++            return;
++        }
+         List<Packet<?>> packets = this.getStopTrackingPackets(objective);
+ 
+         for (ServerPlayer player : this.server.getPlayerList().realPlayers) { // Leaves - only real players
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index 585e7b9..6fd308e 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -107,6 +107,8 @@ import net.minecraft.world.phys.Vec3;
+ import org.apache.commons.lang3.mutable.MutableBoolean;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.culling.EntityCullingManager;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerProvider, GeneratingChunkMap {
+     private static final ChunkResult<List<ChunkAccess>> UNLOADED_CHUNK_LIST_RESULT = ChunkResult.error("Unloaded chunks found in range");
+@@ -403,7 +405,7 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         profiler.push("poi");
+         this.poiManager.tick(haveTime);
+         profiler.popPush("chunk_unload");
+-        if (ca.spottedleaf.moonrise.common.util.TickThread.isWorldTickThread()) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isWorldTickThread() && !AsyncWorldTicker.full(this.level)) {
+             // The idle worker must not enter primary-thread unload or autosave processing.
+             if (!this.level.getChunkSource().snowball$isParallelTickIdle()) {
+                 throw new IllegalStateException("Chunk state changed during idle world tick: " + this.level.dimension().identifier());
+@@ -988,7 +990,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+ 
+     public void addEntity(final Entity entity) { // Leaves - 26.2 dropped AT
+-        org.spigotmc.AsyncCatcher.catchOp("entity track"); // Spigot
++        if (AsyncWorldTicker.full(this.level)) {
++            if (entity instanceof ServerPlayer || EntityCullingManager.enabled()) {
++                AsyncWorldTicker.run(() -> this.addEntity(entity));
++                return;
++            }
++        } else {
++            org.spigotmc.AsyncCatcher.catchOp("entity track"); // Spigot
++        }
+         // Paper start - ignore and warn about illegal addEntity calls instead of crashing server
+         if (!entity.valid || entity.level() != this.level || this.entityMap.containsKey(entity.getId())) {
+             LOGGER.error("Illegal ChunkMap::addEntity for world " + io.papermc.paper.util.MCUtil.getLevelName(this.level)
+@@ -1032,7 +1041,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     }
+ 
+     protected void removeEntity(final Entity entity) {
+-        org.spigotmc.AsyncCatcher.catchOp("entity untrack"); // Spigot
++        if (AsyncWorldTicker.full(this.level)) {
++            if (entity instanceof ServerPlayer || entity.level() != this.level) {
++                AsyncWorldTicker.run(() -> this.removeEntity(entity));
++                return;
++            }
++        } else {
++            org.spigotmc.AsyncCatcher.catchOp("entity untrack"); // Spigot
++        }
+         if (entity instanceof ServerPlayer player) {
+             this.level.getServer().snowballEntityCulling.forget(player); // SnowBall - raytrace entity culling
+             this.updatePlayerStatus(player, false);
+@@ -1133,7 +1149,12 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+     protected void tick() {
+         // Paper start - optimise entity tracker
+         if (true) {
+-            this.newTrackerTick();
++            // Culling's observer cache is primary-thread only. Batch its visibility checks together.
++            if (AsyncWorldTicker.full(this.level) && EntityCullingManager.enabled()) {
++                AsyncWorldTicker.run(this::newTrackerTick);
++            } else {
++                this.newTrackerTick();
++            }
+             return;
+         }
+         // Paper end - optimise entity tracker
+@@ -1410,7 +1431,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+ 
+         public void removePlayer(final ServerPlayer player) {
+-            org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
++            if (AsyncWorldTicker.full(ChunkMap.this.level)) {
++                if (player.level() != ChunkMap.this.level || this.entity.level() != ChunkMap.this.level) {
++                    AsyncWorldTicker.run(() -> this.removePlayer(player));
++                    return;
++                }
++            } else {
++                org.spigotmc.AsyncCatcher.catchOp("player tracker clear"); // Spigot
++            }
+             if (this.seenBy.remove(player.connection)) {
+                 this.serverEntity.removePairing(player);
+                 if (this.seenBy.isEmpty()) {
+@@ -1420,7 +1448,14 @@ public class ChunkMap extends SimpleRegionStorage implements ChunkHolder.PlayerP
+         }
+ 
+         public void updatePlayer(final ServerPlayer player) {
+-            org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
++            if (AsyncWorldTicker.full(ChunkMap.this.level)) {
++                if (player.level() != ChunkMap.this.level || this.entity.level() != ChunkMap.this.level || EntityCullingManager.enabled()) {
++                    AsyncWorldTicker.run(() -> this.updatePlayer(player));
++                    return;
++                }
++            } else {
++                org.spigotmc.AsyncCatcher.catchOp("player tracker update"); // Spigot
++            }
+             if (player != this.entity) {
+                 // Paper start - remove allocation of Vec3 here
+                 // Vec3 deltaToPlayer = player.position().subtract(this.entity.position());
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 54c6f03..899e0c6 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -54,6 +54,7 @@ import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemp
+ import net.minecraft.world.level.storage.LevelStorageSource;
+ import net.minecraft.world.level.storage.SavedDataStorage;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import org.snowballmc.snowball.LeavesConfig; // SnowBall - optimize mob spawning
+ import org.snowballmc.snowball.util.NaturalSpawnCountPipeline; // SnowBall - async natural spawn counts
+ import org.slf4j.Logger;
+@@ -110,6 +111,11 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     }
+ 
+     private ChunkAccess syncLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus) {
++        if (AsyncWorldTicker.full(this.level)) {
++            // Hand off before scheduling: the primary thread must both load and pump its own queue.
++            this.level.moonrise$getChunkTaskScheduler().snowball$checkLoadLocks(chunkX, chunkZ, ChunkTaskScheduler.getAccessRadius(toStatus));
++            return AsyncWorldTicker.call(() -> this.syncLoad(chunkX, chunkZ, toStatus));
++        }
+         this.snowball$requireNoWorldWorker("Cannot wait for an unloaded chunk from a world tick worker");
+         final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler();
+         final CompletableFuture<ChunkAccess> completable = new CompletableFuture<>();
+@@ -362,6 +368,10 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public CompletableFuture<ChunkResult<ChunkAccess>> getChunkFuture(final int chunkX, final int chunkZ,
+                                                                       final ChunkStatus toStatus,
+                                                                       final boolean create) {
++        if (AsyncWorldTicker.full(this.level)) {
++            this.level.moonrise$getChunkTaskScheduler().snowball$checkLoadLocks(chunkX, chunkZ, ChunkTaskScheduler.getAccessRadius(toStatus));
++            return AsyncWorldTicker.call(() -> this.getChunkFuture(chunkX, chunkZ, toStatus, create));
++        }
+         if (TickThread.isWorldTickThread()) {
+             return CompletableFuture.failedFuture(new IllegalStateException("Chunk futures are unavailable on world tick workers: "
+                 + this.level.dimension().identifier() + " at " + new ChunkPos(chunkX, chunkZ)));
+@@ -395,7 +405,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     private CompletableFuture<ChunkResult<ChunkAccess>> getChunkFutureInternal(
+         final int x, final int z, final ChunkStatus targetStatus, final boolean loadOrGenerate, final boolean intendingToBlock
+     ) {
+-        this.snowball$requireNoWorldWorker("Cannot start a chunk future from a world tick worker");
++        if (!AsyncWorldTicker.full(this.level)) {
++            this.snowball$requireNoWorldWorker("Cannot start a chunk future from a world tick worker");
++        }
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, x, z, "Scheduling chunk load off-main");
+ 
+         final int minLevel = ChunkLevel.byStatus(targetStatus);
+@@ -534,8 +546,8 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+     @Override
+     public void tick(final BooleanSupplier haveTime, final boolean tickChunks) {
+-        final boolean worldWorker = TickThread.isWorldTickThread();
+-        if (worldWorker && !this.snowball$isParallelTickIdle()) {
++        final boolean idleWorker = TickThread.isWorldTickThread() && !AsyncWorldTicker.full(this.level);
++        if (idleWorker && !this.snowball$isParallelTickIdle()) {
+             throw new IllegalStateException("Cannot tick a non-idle chunk source on a world tick worker: " + this.level.dimension().identifier());
+         }
+         ProfilerFiller profiler = Profiler.get();
+@@ -544,12 +556,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             this.ticketStorage.purgeStaleTickets(this.chunkMap);
+         }
+ 
+-        if (!worldWorker) {
++        if (!idleWorker) {
+             this.runDistanceManagerUpdates();
+         }
+         profiler.popPush("chunks");
+         if (tickChunks) {
+-            if (!worldWorker) {
++            if (!idleWorker) {
+                 ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getPlayerChunkLoader().tick(); // Paper - rewrite chunk system
+             }
+             this.tickChunks();
+@@ -714,6 +726,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     }
+ 
+     private void tickSpawningChunk(final LevelChunk chunk, final List<MobCategory> spawningCategories, final NaturalSpawner.SpawnState spawnCookie) {
++        AsyncWorldTicker.checkpoint();
+         ChunkPos chunkPos = chunk.getPos();
+         chunk.incrementInhabitedTime();
+         if (true) { // Paper - rewrite chunk system
+@@ -930,10 +943,31 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         public void schedule(final Runnable task) {
+-            ServerChunkCache.this.snowball$requireNoWorldWorker("Cannot schedule a legacy chunk task from a world tick worker");
++            // Concurrent enqueue only. Never rendezvous from inside a load callback or a scheduler lock.
++            if (!AsyncWorldTicker.full(ServerChunkCache.this.level)) {
++                ServerChunkCache.this.snowball$requireNoWorldWorker("Cannot schedule a legacy chunk task from a world tick worker");
++            }
+             super.schedule(task);
+         }
+ 
++        @Override
++        public void managedBlock(final BooleanSupplier condition) {
++            if (AsyncWorldTicker.full(ServerChunkCache.this.level)) {
++                AsyncWorldTicker.run(() -> super.managedBlock(condition));
++            } else {
++                super.managedBlock(condition);
++            }
++        }
++
++        @Override
++        public void executeBlocking(final Runnable task) {
++            if (AsyncWorldTicker.full(ServerChunkCache.this.level)) {
++                AsyncWorldTicker.run(task);
++            } else {
++                super.executeBlocking(task);
++            }
++        }
++
+         @Override
+         protected Thread getRunningThread() {
+             return ServerChunkCache.this.mainThread;
+@@ -947,6 +981,9 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+ 
+         @Override
+         protected boolean pollTask() {
++            if (AsyncWorldTicker.full(ServerChunkCache.this.level)) {
++                return AsyncWorldTicker.call(this::pollTask);
++            }
+             ServerChunkCache.this.snowball$requireNoWorldWorker("Cannot poll legacy or Moonrise chunk queues from a world tick worker");
+             if (ServerChunkCache.this.runDistanceManagerUpdates()) {
+                 return true;
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index cfb7f25..93433e3 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -57,6 +57,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket;
+ import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
+ import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+ import net.minecraft.resources.ResourceKey;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.server.ServerScoreboard;
+ import net.minecraft.server.players.SleepStatus;
+@@ -236,6 +237,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     public final WorldGenSettings worldGenSettings;
+     private @Nullable ServerClockManager clockManager;
+     public boolean hasPhysicsEvent = true; // Paper - BlockPhysicsEvent
++    public boolean snowball$hasGameEventListeners;
+     public boolean hasEntityMoveEvent; // Paper - Add EntityMoveEvent
+     private static final org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry();
+     public final org.bukkit.craftbukkit.persistence.CraftPersistentDataContainer persistentDataContainer = new org.bukkit.craftbukkit.persistence.CraftPersistentDataContainer(DATA_TYPE_REGISTRY);
+@@ -819,19 +821,30 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         this.fluidTicks.snowball$prepare(tick);
+     }
+ 
++    public boolean snowball$unloading;
++    public final MinecraftServer.TickTimes tickTimes5s = new MinecraftServer.TickTimes(100);
++    public final MinecraftServer.TickTimes tickTimes10s = new MinecraftServer.TickTimes(200);
++    public final MinecraftServer.TickTimes tickTimes60s = new MinecraftServer.TickTimes(1200);
++
++    public void snowball$recordFullTick(int tick, long nanos) {
++        this.tickTimes5s.add(tick, nanos);
++        this.tickTimes10s.add(tick, nanos);
++        this.tickTimes60s.add(tick, nanos);
++    }
++
+     public void tick(final BooleanSupplier haveTime) {
+-        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.active(this)) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            if (!AsyncWorldTicker.full(this)) throw new IllegalStateException("Cannot tick a foreign world");
+             if (this.tickRateManager().runsNormally() && this.snowball$needsTickPreparation()) this.snowball$prepareScheduledTicks();
+-            // No owner can touch live state until every synchronous phase in this batch has returned.
+-            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.onCoordinator(this, () ->
+-                this.server.snowball$commitWorld(this, haveTime, () -> this.snowball$tickBody(haveTime, true)));
+-            this.chunkSource.randomState().garbageCollect();
+-            return;
+         }
+-        this.snowball$tickBody(haveTime, false);
++        try {
++            this.snowball$tickBody(haveTime);
++        } finally {
++            this.handlingTick = false;
++        }
+     }
+ 
+-    void snowball$tickBody(final BooleanSupplier haveTime, final boolean deferPoolCleanup) {
++    void snowball$tickBody(final BooleanSupplier haveTime) {
+         final boolean samplePacing = org.snowballmc.snowball.experimental.world.WorldTpsBar.samplesWorlds(); // SnowBall - experimental TPS bar
+         final long pacingStart = samplePacing ? net.minecraft.util.Util.getNanos() : 0L; // SnowBall - experimental TPS bar
+         ProfilerFiller profiler = Profiler.get();
+@@ -863,7 +876,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                     );
+ 
+                     if (event.callEvent()) {
+-                        this.clockManager().setTotalTicks(defaultClock.get(), timerMove.currentTime() + event.getSkipAmount());
++                        long wakeTime = timerMove.currentTime() + event.getSkipAmount();
++                        AsyncWorldTicker.run(() -> this.clockManager().setTotalTicks(defaultClock.get(), wakeTime));
+                     }
+                 }
+                 // Paper end - per-world time
+@@ -880,6 +894,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             this.tickTime();
+         }
+ 
++        AsyncWorldTicker.checkpoint();
+         profiler.push("tickPending");
+         if (!this.isDebug() && runs) {
+             long tick = this.getGameTime();
+@@ -895,8 +910,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             this.raids.tick(this);
+         }
+ 
++        AsyncWorldTicker.checkpoint();
+         profiler.popPush("chunkSource");
+         this.getChunkSource().tick(haveTime, true);
++        AsyncWorldTicker.checkpoint();
+         profiler.popPush("blockEvents");
+         if (runs) {
+             this.runBlockEvents();
+@@ -925,7 +942,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             this.entityTickList
+                 .forEach(
+                     entity -> {
+-                        if (!entity.isRemoved()) {
++                        AsyncWorldTicker.checkpoint();
++                        if (!entity.isRemoved() && entity.level() == this) {
+                             if (!tickRateManager.isEntityFrozen(entity)) {
+                                 profiler.push("checkDespawn");
+                                 entity.checkDespawn();
+@@ -973,7 +991,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             if (this.paperConfig().unsupportedSettings.ticking.blockEntities) { // Paper - option to disable ticking
+             profiler.popPush("blockEntities");
+             if (org.snowballmc.snowball.LeavesConfig.modify.elytraAeronautics.enableNoChunkLoad) {
+-                org.snowballmc.snowball.util.ElytraAeronauticsHelper.tick(this);
++                AsyncWorldTicker.run(() -> org.snowballmc.snowball.util.ElytraAeronauticsHelper.tick(this));
+             }
+             // Leaves end - elytra aeronautics
+             this.tickBlockEntities();
+@@ -982,6 +1000,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             this.spigotConfig.currentPrimedTnt = 0; // Spigot
+         }
+ 
++        AsyncWorldTicker.checkpoint();
+         profiler.push("entityManagement");
+         // Paper - rewrite chunk system
+         profiler.pop();
+@@ -996,7 +1015,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         this.debugSynchronizers.tick(this.server.debugSubscribers());
+         profiler.pop();
+-        if (!deferPoolCleanup) this.chunkSource.randomState().garbageCollect();
++        this.chunkSource.randomState().garbageCollect();
+         // SnowBall start - experimental TPS bar
+         if (samplePacing) {
+             if (this.snowball$worldTickPacing == null) {
+@@ -1038,7 +1057,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             long time = this.levelData.getGameTime() + 1L;
+             this.serverLevelData.setGameTime(time);
+             Profiler.get().push("scheduledFunctions");
+-            this.scheduledEvents.tick(this.server, time); // Paper - per-level scheduledEvents
++            if (!this.scheduledEvents.getEventsIds().isEmpty()) AsyncWorldTicker.run(() -> this.scheduledEvents.tick(this.server, time));
+             Profiler.get().pop();
+         }
+     }
+@@ -1469,24 +1488,20 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     // Paper start - log detailed entity tick information
+-    // TODO replace with varhandle
+-    static final java.util.concurrent.atomic.AtomicReference<Entity> currentlyTickingEntity = new java.util.concurrent.atomic.AtomicReference<>();
++    private static final java.util.concurrent.ConcurrentMap<Thread, Entity> currentlyTickingEntities = new java.util.concurrent.ConcurrentHashMap<>();
+ 
+     public static List<Entity> getCurrentlyTickingEntities() {
+-        Entity ticking = currentlyTickingEntity.get();
+-        List<Entity> ret = java.util.Arrays.asList(ticking == null ? new Entity[0] : new Entity[] { ticking });
+-
+-        return ret;
++        return List.copyOf(currentlyTickingEntities.values());
+     }
+     // Paper end - log detailed entity tick information
+ 
+     public void tickNonPassenger(final Entity entity) {
+         // Paper start - log detailed entity tick information
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot tick an entity off-main");
++        org.spigotmc.AsyncCatcher.catchOp(this, "Cannot tick an entity off-main");
++        if (entity.level() != this) throw new IllegalStateException("Cannot tick a foreign entity");
++        final Thread owner = Thread.currentThread();
++        final boolean outermost = currentlyTickingEntities.putIfAbsent(owner, entity) == null;
+         try {
+-            if (currentlyTickingEntity.get() == null) {
+-                currentlyTickingEntity.lazySet(entity);
+-            }
+             // Paper end - log detailed entity tick information
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push(entity.typeHolder()::getRegisteredName);
+@@ -1495,23 +1510,23 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         final boolean isActive = io.papermc.paper.entity.activation.ActivationRange.checkIfActive(entity); // Paper - EAR 2
+         if (isActive) { // Paper - EAR 2
+         entity.tick();
+-        entity.postTick(); // CraftBukkit
++        if (!AsyncWorldTicker.isFullWorker() || (entity.level() == this && !entity.isRemoved())) entity.postTick(); // CraftBukkit
+         } else {entity.inactiveTick();} // Paper - EAR 2
+         profiler.pop();
+ 
++        if (AsyncWorldTicker.isFullWorker() && (entity.level() != this || entity.isRemoved())) return;
+         for (Entity passenger : entity.getPassengers()) {
+             this.tickPassenger(entity, passenger, isActive); // Paper - EAR 2
+         }
+         // Paper start - log detailed entity tick information
+         } finally {
+-            if (currentlyTickingEntity.get() == entity) {
+-                currentlyTickingEntity.lazySet(null);
+-            }
++            if (outermost) currentlyTickingEntities.remove(owner, entity);
+         }
+         // Paper end - log detailed entity tick information
+     }
+ 
+     private void tickPassenger(final Entity vehicle, final Entity entity, final boolean isActive) { // Paper - EAR 2
++        if (AsyncWorldTicker.isFullWorker() && (vehicle.level() != this || vehicle.isRemoved() || entity.level() != this)) return;
+         if (entity.isRemoved() || entity.getVehicle() != vehicle) {
+             entity.stopRiding();
+         } else if (entity instanceof Player || this.entityTickList.contains(entity)) {
+@@ -1522,7 +1537,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // Paper start - EAR 2
+             if (isActive) {
+             entity.rideTick();
+-            entity.postTick(); // CraftBukkit
++            if (!AsyncWorldTicker.isFullWorker() || (entity.level() == this && !entity.isRemoved())) entity.postTick(); // CraftBukkit
+             } else {
+                 entity.setDeltaMovement(Vec3.ZERO);
+                 entity.inactiveTick();
+@@ -1532,6 +1547,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // Paper end - EAR 2
+             profiler.pop();
+ 
++            if (AsyncWorldTicker.isFullWorker() && (entity.level() != this || entity.isRemoved())) return;
+             for (Entity passenger : entity.getPassengers()) {
+                 this.tickPassenger(entity, passenger, isActive); // Paper - EAR 2
+             }
+@@ -1572,6 +1588,14 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+     public void save(final @Nullable ProgressListener progressListener, final boolean flush, final boolean noSave, final boolean close) {
+         // Paper end - add close param
++        if (AsyncWorldTicker.inFullRound()) {
++            if (close) throw new IllegalStateException("Cannot close a ticking chunk source");
++            if (AsyncWorldTicker.isFullWorker()) {
++                AsyncWorldTicker.run(() -> this.save(progressListener, flush, noSave, false));
++                return;
++            }
++            if (!AsyncWorldTicker.isCoordinating()) throw new IllegalStateException("Cannot save a ticking world asynchronously");
++        }
+         ServerChunkCache chunkSource = this.getChunkSource();
+         if (!noSave) {
+             new org.bukkit.event.world.WorldSaveEvent(this.getWorld()).callEvent(); // CraftBukkit
+@@ -1721,7 +1745,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     // CraftBukkit start
+     private boolean addEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason spawnReason) {
+-        org.spigotmc.AsyncCatcher.catchOp("entity add"); // Spigot
++        org.spigotmc.AsyncCatcher.catchOp(this, "entity add"); // Spigot
+         entity.generation = false; // Paper - Don't fire sync event during generation; Reset flag if it was added during a ServerLevel generation process
+         // Paper start - extra debug info
+         if (entity.valid) {
+@@ -2572,6 +2596,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             return entity;
+         }
+ 
++        if (AsyncWorldTicker.isFullWorker()) return AsyncWorldTicker.call(() -> this.getEntityInAnyDimension(uuid));
+         for (ServerLevel otherLevel : this.getServer().getAllLevels()) {
+             if (otherLevel != this) {
+                 Entity otherEntity = otherLevel.getEntity(uuid);
+@@ -2954,7 +2979,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public LevelEntityGetter<Entity> getEntities() {
+-        org.spigotmc.AsyncCatcher.catchOp("Chunk getEntities call"); // Spigot
++        org.spigotmc.AsyncCatcher.catchOp(this, "Chunk getEntities call"); // Spigot
+         return this.moonrise$getEntityLookup(); // Paper - rewrite chunk system
+     }
+ 
+@@ -2989,6 +3014,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+     }
+ 
+     public void waitForEntities(final ChunkPos centerChunk, final int radius) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.waitForEntities(centerChunk, radius));
++            return;
++        }
+         List<ChunkPos> chunks = ChunkPos.rangeClosed(centerChunk, radius).toList();
+         this.chunkSource.mainThreadProcessor.managedBlock(() -> { // Paper - rewrite chunk system
+             //this.entityManager.processPendingLoads(); // Paper - rewrite chunk system
+@@ -3009,6 +3038,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+     @Override
+     public void close() throws IOException {
++        if (AsyncWorldTicker.inFullRound()) throw new IllegalStateException("Cannot close a ticking world");
++        this.snowball$unloading = true;
+         super.close();
+         //this.entityManager.close(); // Paper - rewrite chunk system
+     }
+@@ -3188,7 +3219,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         @Override
+         public void onTrackingStart(final Entity entity) {
+-            org.spigotmc.AsyncCatcher.catchOp("entity register"); // Spigot
++            org.spigotmc.AsyncCatcher.catchOp(ServerLevel.this, "entity register"); // Spigot
+             // ServerLevel.this.getChunkSource().addEntity(entity); // Paper - ignore and warn about illegal addEntity calls instead of crashing server; moved down below valid=true
+             if (entity instanceof ServerPlayer player) {
+                 ServerLevel.this.players.add(player);
+@@ -3243,7 +3274,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+ 
+         @Override
+         public void onTrackingEnd(final Entity entity) {
+-            org.spigotmc.AsyncCatcher.catchOp("entity unregister"); // Spigot
++            org.spigotmc.AsyncCatcher.catchOp(ServerLevel.this, "entity unregister"); // Spigot
+             // Paper start - Rework map holder tracking - remove the player from the maps they are subscribed to
+             if (entity instanceof Player player) {
+                 for (final MapItemSavedData map : new java.util.ArrayList<>(player.subscribedMaps)) {
+@@ -3297,9 +3328,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+             // CraftBukkit start
+             entity.valid = false;
+             if (!(entity instanceof ServerPlayer) && entity.getRemovalReason() != net.minecraft.world.entity.Entity.RemovalReason.CHANGED_DIMENSION) {
+-                for (ServerPlayer player : ServerLevel.this.server.getPlayerList().getPlayers()) { // Paper - call onEntityRemove for all online players
+-                    player.getBukkitEntity().onEntityRemove(entity);
+-                }
++                AsyncWorldTicker.run(() -> {
++                    for (ServerPlayer player : ServerLevel.this.server.getPlayerList().getPlayers()) {
++                        player.getBukkitEntity().onEntityRemove(entity);
++                    }
++                });
+             }
+             // CraftBukkit end
+             new com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent(entity.getBukkitEntity(), ServerLevel.this.getWorld()).callEvent(); // Paper - fire while valid
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index bd9596c..ad1ec64 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -209,6 +209,7 @@ import net.minecraft.world.scores.TeamColor;
+ import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer { // Paper - rewrite chunk system
+     private static final Logger LOGGER = LogUtils.getLogger();
+@@ -517,6 +518,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public BlockPos adjustSpawnLocation(final ServerLevel level, final BlockPos spawnSuggestion) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.adjustSpawnLocation(level, spawnSuggestion));
++        }
+         CompletableFuture<Vec3> future = PlayerSpawnFinder.findSpawn(level, spawnSuggestion);
+         level.getChunkSource().mainThreadProcessor.managedBlock(future::isDone); // Paper - rewrite chunk system
+         return BlockPos.containing(future.join());
+@@ -640,6 +644,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     private void saveEnderPearls(final ValueOutput playerOutput) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.saveEnderPearls(playerOutput));
++            return;
++        }
+         if (!this.enderPearls.isEmpty()) {
+             ValueOutput.ValueOutputList pearlsOutput = playerOutput.childrenList("ender_pearls");
+ 
+@@ -657,6 +665,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void loadAndSpawnEnderPearls(final ValueInput playerInput) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.loadAndSpawnEnderPearls(playerInput));
++            return;
++        }
+         playerInput.childrenListOrEmpty("ender_pearls").forEach(this::loadAndSpawnEnderPearl);
+     }
+ 
+@@ -772,17 +784,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             this.containerMenu = this.inventoryMenu;
+         }
+ 
+-        Entity camera = this.getCamera();
+-        if (camera != this) {
+-            if (camera.isAlive()) {
+-                this.absSnapTo(camera.getX(), camera.getY(), camera.getZ(), camera.getYRot(), camera.getXRot());
+-                this.level().getChunkSource().move(this);
+-                if (this.wantsToStopRiding()) {
+-                    this.setCamera(this);
+-                }
+-            } else {
+-                this.setCamera(this);
+-            }
++        // SnowBall - a spectator's camera may have moved to another world since the last tick.
++        if (this.camera != null && this.camera != this && AsyncWorldTicker.isFullWorker()) {
++            snowball$runOwnedTick(this, this::snowball$updateCamera);
++            if (!AsyncWorldTicker.full(this.level()) || this.isRemoved()) return;
++        } else {
++            this.snowball$updateCamera();
+         }
+ 
+         CriteriaTriggers.TICK.trigger(this);
+@@ -799,6 +806,21 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }
+     }
+ 
++    private void snowball$updateCamera() {
++        Entity camera = this.getCamera();
++        if (camera != this) {
++            if (camera.isAlive()) {
++                this.absSnapTo(camera.getX(), camera.getY(), camera.getZ(), camera.getYRot(), camera.getXRot());
++                this.level().getChunkSource().move(this);
++                if (this.wantsToStopRiding()) {
++                    this.setCamera(this);
++                }
++            } else {
++                this.setCamera(this);
++            }
++        }
++    }
++
+     private void updatePlayerAttributes() {
+         AttributeInstance blockInteractionRange = this.getAttribute(Attributes.BLOCK_INTERACTION_RANGE);
+         if (blockInteractionRange != null) {
+@@ -829,6 +851,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void doTick() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            snowball$runOwnedTick(this, this::doTick);
++            return;
++        }
+         try {
+             if (this.valid && (!this.isSpectator() || !this.touchingUnloadedChunk())) { // Paper - don't tick dead players that are not in the world currently (pending respawn)
+                 super.tick();
+@@ -1402,6 +1428,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         final boolean consumeSpawnBlock, final TeleportTransition.PostTeleportTransition postTeleportTransition,
+         final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason
+     ) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.findRespawnPositionAndUseSpawnBlock0(consumeSpawnBlock, postTeleportTransition, respawnReason));
++        }
+         TeleportTransition teleportTransition;
+         boolean isBedSpawn = false;
+         boolean isAnchorSpawn = false;
+@@ -1541,6 +1570,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public static Optional<ServerPlayer.RespawnPosAngle> findRespawnAndUseSpawnBlock(
+         final ServerLevel level, final ServerPlayer.RespawnConfig respawnConfig, final boolean consumeSpawnBlock
+     ) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> findRespawnAndUseSpawnBlock(level, respawnConfig, consumeSpawnBlock));
++        }
+         LevelData.RespawnData respawnData = respawnConfig.respawnData;
+         BlockPos pos = respawnData.pos();
+         float yaw = respawnData.yaw();
+@@ -1577,6 +1609,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void showEndCredits() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.showEndCredits());
++            return;
++        }
+         this.unRide();
+         this.level().removePlayerImmediately(this, Entity.RemovalReason.CHANGED_DIMENSION);
+         if (!this.wonGame) {
+@@ -1587,7 +1623,15 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     @Override
+-    public @Nullable ServerPlayer teleport(TeleportTransition transition) { // Paper - make non-final
++    public @Nullable ServerPlayer teleport(final TeleportTransition transition) {
++        // SnowBall - the teleport event may redirect even same-world moves; internalTeleport requires the main thread.
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.snowball$teleportPlayer(transition));
++        }
++        return this.snowball$teleportPlayer(transition);
++    }
++
++    private @Nullable ServerPlayer snowball$teleportPlayer(TeleportTransition transition) { // Paper - make non-final
+         if (this.isSleeping()) return null; // CraftBukkit - SPIGOT-3154
+         if (this.isRemoved()) {
+             return null;
+@@ -1831,6 +1875,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public boolean startSleeping(final BlockPos bedPosition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.startSleeping(bedPosition));
++        }
+         if (!super.startSleeping(bedPosition)) {
+             return false;
+         }
+@@ -1861,6 +1908,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public void stopSleepInBed(final boolean forcefulWakeUp, final boolean updateLevelList) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.stopSleepInBed(forcefulWakeUp, updateLevelList));
++            return;
++        }
+         if (!this.isSleeping()) return; // CraftBukkit - Can't leave bed if not in one!
+         // CraftBukkit start - fire PlayerBedLeaveEvent
+         org.bukkit.block.Block bed = org.bukkit.craftbukkit.block.CraftBlock.at(this.level(), this.getSleepingPos().orElse(this.blockPosition()));
+@@ -2123,6 +2174,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public void rideTick() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            snowball$runOwnedTick(this, this::rideTick);
++            return;
++        }
+         double preX = this.getX();
+         double preY = this.getY();
+         double preZ = this.getZ();
+@@ -2400,12 +2455,20 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void teleportTo(final double x, final double y, final double z, final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.teleportTo(x, y, z, cause));
++            return;
++        }
+         this.connection.teleport(new PositionMoveRotation(new Vec3(x, y, z), Vec3.ZERO, 0.0F, 0.0F), Relative.union(Relative.DELTA, Relative.ROTATION), cause);
+         // Paper end - pass cause
+     }
+ 
+     @Override
+     public void teleportRelative(final double dx, final double dy, final double dz) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.teleportRelative(dx, dy, dz));
++            return;
++        }
+         this.connection.teleport(new PositionMoveRotation(new Vec3(dx, dy, dz), Vec3.ZERO, 0.0F, 0.0F), Relative.ALL);
+     }
+ 
+@@ -2421,6 +2484,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         final boolean resetCamera
+         , final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause // CraftBukkit
+     ) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleportTo(level, x, y, z, relatives, newYRot, newXRot, resetCamera, cause));
++        }
+         if (this.isSleeping()) {
+             this.stopSleepInBed(true, true);
+         }
+@@ -2685,6 +2751,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void setCamera(final @Nullable Entity newCamera) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setCamera(newCamera));
++            return;
++        }
+         Entity oldCamera = this.getCamera();
+         this.camera = newCamera == null ? this : newCamera;
+         if (oldCamera != this.camera) {
+@@ -2761,6 +2831,10 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public boolean setRespawnPosition(ServerPlayer.@Nullable RespawnConfig respawnConfig, final boolean showMessage, com.destroystokyo.paper.event.player.PlayerSetSpawnEvent.Cause cause) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            final RespawnConfig requested = respawnConfig;
++            return AsyncWorldTicker.call(() -> this.setRespawnPosition(requested, showMessage, cause));
++        }
+         org.bukkit.Location spawnLoc = null;
+         boolean actuallyDisplayInChat = false;
+         if (respawnConfig != null) {
+@@ -2950,6 +3024,13 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+     @Override
+     public boolean startRiding(final Entity entityToRide, final boolean force, final boolean sendEventAndTriggers) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.snowball$startRiding(entityToRide, force, sendEventAndTriggers));
++        }
++        return this.snowball$startRiding(entityToRide, force, sendEventAndTriggers);
++    }
++
++    private boolean snowball$startRiding(final Entity entityToRide, final boolean force, final boolean sendEventAndTriggers) {
+         if (super.startRiding(entityToRide, force, sendEventAndTriggers)) {
+             entityToRide.positionRider(this);
+             this.connection.teleport(new PositionMoveRotation(this.position(), Vec3.ZERO, 0.0F, 0.0F), Relative.ROTATION);
+@@ -3048,10 +3129,18 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void registerEnderPearl(final ThrownEnderpearl enderPearl) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.registerEnderPearl(enderPearl));
++            return;
++        }
+         this.enderPearls.add(enderPearl);
+     }
+ 
+     public void deregisterEnderPearl(final ThrownEnderpearl enderPearl) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.deregisterEnderPearl(enderPearl));
++            return;
++        }
+         this.enderPearls.remove(enderPearl);
+     }
+ 
+@@ -3078,6 +3167,9 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public long registerAndUpdateEnderPearlTicket(final ThrownEnderpearl enderpearl) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.registerAndUpdateEnderPearlTicket(enderpearl));
++        }
+         if (enderpearl.level() instanceof ServerLevel enderPearlLevel) {
+             ChunkPos chunkPos = enderpearl.chunkPosition();
+             this.registerEnderPearl(enderpearl);
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 72a6058..347176d 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -416,7 +416,8 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             this.close();
+         }
+ 
+-        boolean flush = !this.suspendFlushingOnServerThread || !this.server.isSameThread();
++        boolean flush = !this.suspendFlushingOnServerThread || (!this.server.isSameThread()
++            && !(this instanceof ServerGamePacketListenerImpl game && org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(game.player.level())));
+ 
+         try {
+             this.connection.send(packet, listener, flush);
+@@ -440,6 +441,10 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     }
+ 
+     public void disconnect(final DisconnectionDetails details) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.disconnect(details));
++            return;
++        }
+         // CraftBukkit start - fire PlayerKickEvent
+         if (!this.connection.isConnected()) {
+             return;
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 43d9252..c00aa3d 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1973,6 +1973,11 @@ public class ServerGamePacketListenerImpl
+     }
+ 
+     public void internalTeleport(PositionMoveRotation destination, Set<Relative> relatives) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            final PositionMoveRotation target = destination;
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.internalTeleport(target, relatives));
++            return;
++        }
+         org.spigotmc.AsyncCatcher.catchOp("teleport"); // Paper
+         // Paper start - Prevent teleporting dead entities
+         if (this.player.isRemoved()) {
+diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
+index 54233bd..ca60288 100644
+--- a/net/minecraft/server/players/PlayerList.java
++++ b/net/minecraft/server/players/PlayerList.java
+@@ -958,6 +958,10 @@ public abstract class PlayerList {
+ 
+     // CraftBukkit start - add a world/entity limited version
+     public void broadcastAll(Packet packet, net.minecraft.world.entity.player.Player entityhuman) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastAll(packet, entityhuman));
++            return;
++        }
+         for (ServerPlayer entityplayer : this.players) { // Paper - replace for i with for each for thread safety
+             if (entityhuman != null && !entityplayer.getBukkitEntity().canSee(entityhuman.getBukkitEntity())) {
+                 continue;
+@@ -975,12 +979,20 @@ public abstract class PlayerList {
+     // CraftBukkit end
+ 
+     public void broadcastAll(final Packet<?> packet) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastAll(packet));
++            return;
++        }
+         for (ServerPlayer player : this.players) {
+             player.connection.send(packet);
+         }
+     }
+ 
+     public void broadcastAll(final Packet<?> packet, final ResourceKey<Level> dimension) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastAll(packet, dimension));
++            return;
++        }
+         for (ServerPlayer player : this.players) {
+             if (player.level().dimension() == dimension) {
+                 player.connection.send(packet);
+@@ -989,6 +1001,10 @@ public abstract class PlayerList {
+     }
+ 
+     public void broadcastSystemToTeam(final Player player, final Component message) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastSystemToTeam(player, message));
++            return;
++        }
+         Team team = player.getTeam();
+         if (team != null) {
+             for (String name : team.getPlayers()) {
+@@ -1001,6 +1017,10 @@ public abstract class PlayerList {
+     }
+ 
+     public void broadcastSystemToAllExceptTeam(final Player player, final Component message) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastSystemToAllExceptTeam(player, message));
++            return;
++        }
+         Team team = player.getTeam();
+         if (team == null) {
+             this.broadcastSystemMessage(message, false);
+@@ -1151,6 +1171,10 @@ public abstract class PlayerList {
+         final ResourceKey<Level> dimension,
+         final Packet<?> packet
+     ) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcast(except, x, y, z, range, dimension, packet));
++            return;
++        }
+         for (int i = 0; i < this.players.size(); i++) {
+             ServerPlayer player = this.players.get(i);
+             // CraftBukkit start - Test if player receiving packet can see the source of the packet
+@@ -1174,6 +1198,10 @@ public abstract class PlayerList {
+         this.saveAll(-1);
+     }
+     public void saveAll(final int interval) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.saveAll(interval));
++            return;
++        }
+         // Paper end - Incremental chunk and player saving
+         io.papermc.paper.util.MCUtil.ensureMain("Save Players" , () -> { // Paper - Ensure main
+         // Paper start - Incremental chunk and player saving
+@@ -1320,6 +1348,10 @@ public abstract class PlayerList {
+     }
+ 
+     public void broadcastSystemMessage(final Component message, final Function<ServerPlayer, Component> playerMessages, final boolean overlay) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.broadcastSystemMessage(message, playerMessages, overlay));
++            return;
++        }
+         this.server.sendSystemMessage(message);
+ 
+         for (ServerPlayer player : this.players) {
+diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
+index 3c9d631..e59e09b 100644
+--- a/net/minecraft/server/waypoints/ServerWaypointManager.java
++++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
+@@ -163,6 +163,9 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
+         if (!org.snowballmc.snowball.experimental.culling.EntityCullingManager.enabled()) {
+             return false;
+         }
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            return org.snowballmc.snowball.experimental.world.AsyncWorldTicker.call(() -> this.snowball$cullWaypoint(player, waypoint));
++        }
+         final boolean hidden = waypoint instanceof net.minecraft.world.entity.LivingEntity entity
+             && !WaypointTransmitter.doesSourceIgnoreReceiver(entity, player)
+             && player.level().getServer().snowballEntityCulling.shouldCull(player, entity);
+diff --git a/net/minecraft/util/thread/BlockableEventLoop.java b/net/minecraft/util/thread/BlockableEventLoop.java
+index 9b1f006..09a7b36 100644
+--- a/net/minecraft/util/thread/BlockableEventLoop.java
++++ b/net/minecraft/util/thread/BlockableEventLoop.java
+@@ -100,7 +100,12 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+         return this.name;
+     }
+ 
++    private boolean snowball$handoff() {
++        return this instanceof net.minecraft.server.MinecraftServer && org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker();
++    }
++
+     public <V> CompletableFuture<V> submit(final Supplier<V> supplier) {
++        if (this.snowball$handoff()) return org.snowballmc.snowball.experimental.world.AsyncWorldTicker.call(() -> this.submit(supplier));
+         return this.scheduleExecutables() ? CompletableFuture.supplyAsync(supplier, this) : CompletableFuture.completedFuture(supplier.get());
+     }
+ 
+@@ -113,6 +118,7 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+ 
+     @CheckReturnValue
+     public CompletableFuture<Void> submit(final Runnable runnable) {
++        if (this.snowball$handoff()) return org.snowballmc.snowball.experimental.world.AsyncWorldTicker.call(() -> this.submit(runnable));
+         if (this.scheduleExecutables()) {
+             return this.submitAsync(runnable);
+         }
+@@ -122,6 +128,10 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+     }
+ 
+     public void executeBlocking(final Runnable runnable) {
++        if (this.snowball$handoff()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(runnable);
++            return;
++        }
+         this.snowball$requireNoWorldWorker("wait on");
+         if (!this.isSameThread()) {
+             this.submitAsync(runnable).join();
+@@ -187,6 +197,10 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+     }
+ 
+     public void managedBlock(final BooleanSupplier condition) {
++        if (this.snowball$handoff()) {
++            org.snowballmc.snowball.experimental.world.AsyncWorldTicker.run(() -> this.managedBlock(condition));
++            return;
++        }
+         this.snowball$requireNoWorldWorker("managed-block on");
+         this.blockingCount++;
+ 
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 2cbef68..45d27c0 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -156,6 +156,7 @@ import org.jetbrains.annotations.Contract;
+ import org.joml.Quaternionf;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public abstract class Entity
+     implements Nameable,
+@@ -334,6 +335,7 @@ public abstract class Entity
+     public boolean syncPosition;
+     public boolean syncVelocity;
+     public @Nullable PortalProcessor portalProcess;
++    private @Nullable PortalProcessor snowball$pendingPortal;
+     private int portalCooldown;
+     private boolean permanentlyInvulnerable;
+     protected UUID uuid = Mth.createInsecureUUID(this.random);
+@@ -903,8 +905,25 @@ public abstract class Entity
+         this.totalEntityAge++; // Paper - age-like counter for all entities
+     }
+ 
++    // SnowBall - an earlier coordinator callback may have removed or transferred the queued entity.
++    protected static void snowball$runOwnedTick(final Entity entity, final Runnable tick) {
++        final Level source = entity.level();
++        if (!AsyncWorldTicker.full(source)) return;
++        AsyncWorldTicker.run(() -> {
++            if (entity.level() == source && !entity.isRemoved()) tick.run();
++        });
++    }
++
+     // CraftBukkit start
+     public void postTick() {
++        if (this.snowball$pendingPortal != null) {
++            final PortalProcessor portal = this.snowball$pendingPortal;
++            this.snowball$pendingPortal = null;
++            if (this.portalProcess == portal && this.level() instanceof ServerLevel level && AsyncWorldTicker.full(level) && this.isAlive()) {
++                this.snowball$finishPortal(level);
++            }
++            return;
++        }
+         if (org.snowballmc.snowball.LeavesConfig.fix.vanillaPortalHandle) return; // Leaves - vanilla
+         // No clean way to break out of ticking once the entity has been copied to a new world, so instead we move the portalling later in the tick cycle
+         if (!(this instanceof ServerPlayer) && this.isAlive()) { // Paper - don't attempt to teleport dead entities
+@@ -927,7 +946,14 @@ public abstract class Entity
+             this.boardingCooldown--;
+         }
+ 
+-        if (org.snowballmc.snowball.LeavesConfig.fix.vanillaPortalHandle || this instanceof ServerPlayer) this.handlePortal(); // CraftBukkit - Moved up to postTick // Leaves - vanilla
++        if (org.snowballmc.snowball.LeavesConfig.fix.vanillaPortalHandle || this instanceof ServerPlayer) {
++            // SnowBall - preserve the vanilla readiness check, but never resume subclass logic after a worker transfers its entity.
++            if (this.portalProcess != null && !(this instanceof ServerPlayer) && AsyncWorldTicker.isFullWorker()) {
++                this.snowball$processPortal(true);
++            } else {
++                this.handlePortal();
++            }
++        }
+         if (this.canSpawnSprintParticle()) {
+             this.spawnSprintParticle();
+         }
+@@ -1190,7 +1216,11 @@ public abstract class Entity
+ 
+         final Vec3 originalMovement = delta; // Paper - Expose pre-collision velocity
+         // Paper start - detailed watchdog information
+-        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot move an entity off-main");
++        if (AsyncWorldTicker.full(this.level)) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot move an entity outside its world tick");
++        } else {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot move an entity off-main");
++        }
+         synchronized (this.posLock) {
+             this.moveStartX = this.getX();
+             this.moveStartY = this.getY();
+@@ -2019,6 +2049,9 @@ public abstract class Entity
+     }
+ 
+     public BlockPos adjustSpawnLocation(final ServerLevel level, final BlockPos spawnSuggestion) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.adjustSpawnLocation(level, spawnSuggestion));
++        }
+         BlockPos spawnBlockPos = level.getRespawnData().pos();
+         Vec3 spawnPos = Vec3.atCenterOf(spawnBlockPos);
+         int spawnHeight = level.getChunkAt(spawnBlockPos).getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, spawnBlockPos.getX(), spawnBlockPos.getZ()) + 1;
+@@ -3750,19 +3783,21 @@ public abstract class Entity
+     }
+ 
+     protected void handlePortal() {
++        this.snowball$processPortal(false);
++    }
++
++    private void snowball$processPortal(final boolean deferTransfer) {
+         if (this.level() instanceof ServerLevel level) {
+             this.processPortalCooldown();
+             if (this.portalProcess != null) {
+                 if (this.portalProcess.processPortalTeleportation(level, this, this.canUsePortal(false))) {
+-                    ProfilerFiller profiler = Profiler.get();
+-                    profiler.push("portal");
++                    // Preserve the cooldown at the readiness point so movement cannot re-arm the entrance before postTick.
+                     this.setPortalCooldown();
+-                    TeleportTransition teleportTransition = this.portalProcess.getPortalDestination(level, this);
+-                    if (teleportTransition != null) {
+-                        this.teleportToPortalDestination(level, teleportTransition);
++                    if (deferTransfer) {
++                        this.snowball$pendingPortal = this.portalProcess;
++                    } else {
++                        this.snowball$finishPortal(level);
+                     }
+-
+-                    profiler.pop();
+                 } else if (this.portalProcess.hasExpired()) {
+                     this.portalProcess = null;
+                 }
+@@ -3770,7 +3805,31 @@ public abstract class Entity
+         }
+     }
+ 
++    private void snowball$finishPortal(final ServerLevel level) {
++        // SnowBall - resolve the exit, run events and move the entire passenger tree in one safe point.
++        if (AsyncWorldTicker.isFullWorker()) {
++            final PortalProcessor portal = this.portalProcess;
++            snowball$runOwnedTick(this, () -> {
++                if (this.portalProcess == portal && this.level() == level) this.snowball$finishPortal(level);
++            });
++            return;
++        }
++        ProfilerFiller profiler = Profiler.get();
++        profiler.push("portal");
++        TeleportTransition teleportTransition = this.portalProcess.getPortalDestination(level, this);
++        if (teleportTransition != null) {
++            this.teleportToPortalDestination(level, teleportTransition);
++        }
++        profiler.pop();
++    }
++
+     public void teleportToPortalDestination(final ServerLevel level, final TeleportTransition teleportTransition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> {
++                if (this.level() == level && !this.isRemoved()) this.teleportToPortalDestination(level, teleportTransition);
++            });
++            return;
++        }
+         ServerLevel newLevel = teleportTransition.newLevel();
+         if (level.isAllowedToEnterPortal(newLevel) && (newLevel.dimension() == level.dimension() || this.canTeleport(level, newLevel))) {
+             this.teleport(teleportTransition);
+@@ -4276,7 +4335,15 @@ public abstract class Entity
+         this.portalProcess = oldEntity.portalProcess;
+     }
+ 
+-    public @Nullable Entity teleport(TeleportTransition transition) { // Paper - remove param final
++    public @Nullable Entity teleport(final TeleportTransition transition) {
++        // SnowBall - even a local destination can be redirected by a plugin. Do not redispatch subclass overrides.
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.snowball$teleportEntity(transition));
++        }
++        return this.snowball$teleportEntity(transition);
++    }
++
++    private @Nullable Entity snowball$teleportEntity(TeleportTransition transition) { // Paper - remove param final
+         // Paper start - Fix item duplication and teleport issues
+         if (!(org.snowballmc.snowball.LeavesConfig.modify.oldMC.enderDragonPartCanUseEndPortal && this instanceof net.minecraft.world.entity.boss.enderdragon.EnderDragonPart)) if ((!this.isAlive() || !this.valid) && (transition.newLevel() != this.level)) { // Leaves - endDragonPartCanUseEndPortal
+             LOGGER.warn("Illegal Entity Teleport {} to {}:{}", this, transition.newLevel(), transition.position(), new Throwable());
+@@ -4492,6 +4559,10 @@ public abstract class Entity
+     }
+ 
+     public void placePortalTicket(final BlockPos ticketPosition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.placePortalTicket(ticketPosition));
++            return;
++        }
+         if (this.level() instanceof ServerLevel serverLevel) {
+             serverLevel.getChunkSource().addTicketWithRadius(TicketType.PORTAL, ChunkPos.containing(ticketPosition), 3);
+         }
+@@ -4674,6 +4745,9 @@ public abstract class Entity
+         final org.bukkit.event.player.PlayerTeleportEvent.TeleportCause cause
+     ) {
+         // CraftBukkit end
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleportTo(level, x, y, z, relatives, newYRot, newXRot, resetCamera, cause));
++        }
+         Entity newEntity = this.teleport(
+             new TeleportTransition(level, new Vec3(x, y, z), Vec3.ZERO, newYRot, newXRot, relatives, TeleportTransition.DO_NOTHING).withCause(cause) // CraftBukkit
+         );
+diff --git a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+index 4abbb6a..c711142 100644
+--- a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
++++ b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
+@@ -29,6 +29,7 @@ import net.minecraft.world.phys.EntityHitResult;
+ import net.minecraft.world.phys.HitResult;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class ThrownEnderpearl extends ThrowableItemProjectile {
+     private long ticketTimer = 0L;
+@@ -48,6 +49,10 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     protected void setOwner(final @Nullable EntityReference<Entity> owner) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setOwner(owner));
++            return;
++        }
+         this.deregisterFromCurrentOwner();
+         super.setOwner(owner);
+         this.registerToCurrentOwner();
+@@ -67,6 +72,9 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     public @Nullable Entity getOwner() {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getOwner());
++        }
+         return this.owner != null && this.level() instanceof ServerLevel serverLevel ? this.owner.getEntity(serverLevel, Entity.class) : super.getOwner();
+     }
+ 
+@@ -83,6 +91,10 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     protected void onHit(final HitResult hitResult) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.onHit(hitResult));
++            return;
++        }
+         super.onHit(hitResult);
+ 
+         for (int i = 0; i < 32; i++) {
+@@ -172,6 +184,11 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     public void tick() {
++        // SnowBall - the owner may be cached in another dimension. Keep lookup, collision, damage and tickets together.
++        if (AsyncWorldTicker.isFullWorker()) {
++            snowball$runOwnedTick(this, this::tick);
++            return;
++        }
+         if (this.level() instanceof ServerLevel serverLevel) {
+             int var7 = SectionPos.blockToSectionCoord(this.position().x());
+             int previousChunkZ = SectionPos.blockToSectionCoord(this.position().z());
+@@ -207,6 +224,9 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     public @Nullable Entity teleport(final TeleportTransition transition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.teleport(transition));
++        }
+         Entity newEntity = super.teleport(transition);
+         if (newEntity != null) {
+             if (!this.level().paperConfig().misc.legacyEnderPearlBehavior) newEntity.placePortalTicket(BlockPos.containing(newEntity.position())); // Paper - Allow using old ender pearl behavior
+@@ -217,6 +237,9 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     public boolean canTeleport(final Level from, final Level to) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.canTeleport(from, to));
++        }
+         return from.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.END && to.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.OVERWORLD && this.getOwner() instanceof ServerPlayer player // CraftBukkit
+             ? super.canTeleport(from, to) && player.seenCredits
+             : super.canTeleport(from, to);
+@@ -224,6 +247,10 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     protected void onInsideBlock(final BlockState state) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.onInsideBlock(state));
++            return;
++        }
+         super.onInsideBlock(state);
+         if (state.is(Blocks.END_GATEWAY) && this.getOwner() instanceof ServerPlayer player) {
+             player.onInsideBlock(state);
+@@ -232,6 +259,10 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+ 
+     @Override
+     public void onRemoval(final Entity.RemovalReason reason) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.onRemoval(reason));
++            return;
++        }
+         if (reason != Entity.RemovalReason.UNLOADED_WITH_PLAYER) {
+             this.deregisterFromCurrentOwner();
+         }
+diff --git a/net/minecraft/world/level/BaseCommandBlock.java b/net/minecraft/world/level/BaseCommandBlock.java
+index e730265..c163097 100644
+--- a/net/minecraft/world/level/BaseCommandBlock.java
++++ b/net/minecraft/world/level/BaseCommandBlock.java
+@@ -19,6 +19,7 @@ import net.minecraft.world.level.gamerules.GameRules;
+ import net.minecraft.world.level.storage.ValueInput;
+ import net.minecraft.world.level.storage.ValueOutput;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public abstract class BaseCommandBlock {
+     private static final Component DEFAULT_NAME = Component.literal("@");
+@@ -91,6 +92,10 @@ public abstract class BaseCommandBlock {
+     }
+ 
+     public boolean performCommand(final ServerLevel level) {
++        // SnowBall - ServerCommandEvent derives its async flag from the constructing thread.
++        if (AsyncWorldTicker.full(level)) {
++            return AsyncWorldTicker.call(() -> this.performCommand(level));
++        }
+         if (level.getGameTime() == this.lastExecution) {
+             return false;
+         }
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 26aa731..30af2df 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1068,6 +1068,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public boolean setBlock(final BlockPos pos, final BlockState blockState, @Block.UpdateFlags int updateFlags, final int updateLimit) { // Leaves - remove final on updateFlags for no-block-update
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot write blocks in a foreign world");
++        }
+         // Leaves start - no block update
+         if (org.snowballmc.snowball.command.leaves.subcommands.BlockUpdateCommand.isNoBlockUpdate()) {
+             updateFlags = updateFlags & ~Block.UPDATE_NEIGHBORS | Block.UPDATE_SKIP_ON_PLACE;
+@@ -1173,6 +1176,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     // CraftBukkit start - Split off from above in order to directly send client and physic updates
+     public void notifyAndUpdatePhysics(BlockPos pos, LevelChunk chunk, BlockState oldState, BlockState blockState, BlockState newState, @Block.UpdateFlags int updateFlags, int updateLimit) {
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.isFullWorker()) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot write blocks in a foreign world");
++        }
+         // Leaves start - no block update
+         if (org.snowballmc.snowball.command.leaves.subcommands.BlockUpdateCommand.isNoBlockUpdate()) {
+             updateFlags = updateFlags & ~Block.UPDATE_NEIGHBORS | Block.UPDATE_SKIP_ON_PLACE;
+@@ -1344,6 +1350,9 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public BlockState getBlockState(final BlockPos pos) {
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isWorldTickThread()) {
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot read blocks in a foreign world");
++        }
+         // CraftBukkit start - tree generation
+         if (this.captureTreeGeneration) {
+             CraftBlockState previous = this.capturedBlockStates.get(pos); // Paper
+@@ -1616,7 +1625,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     // Leaves start - Lithium Sleeping Block Entity
+     public @org.jspecify.annotations.Nullable BlockEntity lithium$getLoadedExistingBlockEntity(BlockPos pos) {
+         if (!this.isOutsideBuildHeight(pos)) {
+-            if (this.isClientSide || Thread.currentThread() == this.thread) {
++            if (this.isClientSide || Thread.currentThread() == this.thread || org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(this)) {
+                 ChunkAccess chunk = this.getChunk(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()), ChunkStatus.FULL, false);
+                 if (chunk != null) {
+                     return chunk.getBlockEntity(pos);
+@@ -1763,7 +1772,8 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         if (!this.isInValidBounds(pos)) {
+             return null;
+         } else {
+-            return !this.isClientSide() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() // Paper - rewrite chunk system
++            return !this.isClientSide() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()
++                && !org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(this)
+                 ? null
+                 : this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
+         }
+diff --git a/net/minecraft/world/level/NaturalSpawner.java b/net/minecraft/world/level/NaturalSpawner.java
+index e10eee9..b94ec3c 100644
+--- a/net/minecraft/world/level/NaturalSpawner.java
++++ b/net/minecraft/world/level/NaturalSpawner.java
+@@ -82,22 +82,10 @@ public final class NaturalSpawner {
+         final boolean countMobs
+     ) {
+         // Paper end - Optional per player mob spawns
+-        // SnowBall - the idle pilot must never enter the primary-thread entity enumeration.
+-        final Iterable<Entity> entities;
+-        if (ca.spottedleaf.moonrise.common.util.TickThread.isWorldTickThread()) {
+-            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(level, "Cannot count mobs in a foreign world");
+-            if (level.moonrise$getEntityLookup().getEntityCount() != 0) {
+-                throw new IllegalStateException("Entities appeared during an idle world tick: " + level.dimension().identifier());
+-            }
+-            entities = List.of();
+-        } else {
+-            entities = level.getAllEntities();
+-        }
+-        // SnowBall end - restricted idle world tick
+         PotentialCalculator spawnPotential = new PotentialCalculator();
+         Object2IntOpenHashMap<MobCategory> mobCounts = new Object2IntOpenHashMap<>();
+ 
+-        for (Entity entity : entities) {
++        for (Entity entity : snowball$spawnEntities(level)) {
+             if (!(entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence()))) {
+                 MobCategory category = entity.getType().getCategory();
+                 if (category != MobCategory.MISC) {
+@@ -134,6 +122,21 @@ public final class NaturalSpawner {
+         return new NaturalSpawner.SpawnState(spawnableChunkCount, mobCounts, spawnPotential, localMobCapCalculator);
+     }
+ 
++    private static Iterable<Entity> snowball$spawnEntities(final ServerLevel level) {
++        if (!ca.spottedleaf.moonrise.common.util.TickThread.isWorldTickThread()) {
++            return level.getAllEntities();
++        }
++        ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(level, "Cannot count mobs in a foreign world");
++        if (org.snowballmc.snowball.experimental.world.AsyncWorldTicker.full(level)) {
++            // Same snapshot as ServerLevel#getAllEntities, without relaxing the global AsyncCatcher.
++            return level.moonrise$getEntityLookup().getAll();
++        }
++        if (level.moonrise$getEntityLookup().getEntityCount() != 0) {
++            throw new IllegalStateException("Entities appeared during an idle world tick: " + level.dimension().identifier());
++        }
++        return List.of();
++    }
++
+     // SnowBall start - async natural spawn counts
+     private static @Nullable MobCategory countableCategory(final Entity entity) {
+         if (entity instanceof Mob mob && (mob.isPersistenceRequired() || mob.requiresCustomPersistence())) {
+@@ -159,7 +162,7 @@ public final class NaturalSpawner {
+         final ServerLevel level, final NaturalSpawner.ChunkGetter chunkGetter, final boolean countAllMobs
+     ) {
+         final List<NaturalSpawnCountPipeline.Sample> samples = new ArrayList<>();
+-        for (final Entity entity : level.getAllEntities()) {
++        for (final Entity entity : snowball$spawnEntities(level)) {
+             final MobCategory category = countableCategory(entity);
+             if (category == null || (!countAllMobs && !isNaturalSpawn(entity))) {
+                 continue;
+diff --git a/net/minecraft/world/level/block/DispenserBlock.java b/net/minecraft/world/level/block/DispenserBlock.java
+index 0552ae1..bf8f48d 100644
+--- a/net/minecraft/world/level/block/DispenserBlock.java
++++ b/net/minecraft/world/level/block/DispenserBlock.java
+@@ -43,6 +43,7 @@ import net.minecraft.world.level.redstone.Orientation;
+ import net.minecraft.world.phys.BlockHitResult;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import org.slf4j.Logger;
+ 
+ public class DispenserBlock extends BaseEntityBlock {
+@@ -78,6 +79,11 @@ public class DispenserBlock extends BaseEntityBlock {
+     }
+ 
+     public void dispenseFrom(final ServerLevel level, final BlockState state, final BlockPos pos) {
++        // Registered behaviors cache direction and success; include event reroutes in the same coordinator call.
++        if (AsyncWorldTicker.full(level)) {
++            AsyncWorldTicker.run(() -> this.dispenseFrom(level, state, pos));
++            return;
++        }
+         DispenserBlockEntity blockEntity = level.getBlockEntity(pos, BlockEntityTypes.DISPENSER).orElse(null);
+         if (blockEntity == null) {
+             LOGGER.warn("Ignoring dispensing attempt for Dispenser without matching block entity at {}", pos);
+diff --git a/net/minecraft/world/level/block/DropperBlock.java b/net/minecraft/world/level/block/DropperBlock.java
+index b13c432..26d5746 100644
+--- a/net/minecraft/world/level/block/DropperBlock.java
++++ b/net/minecraft/world/level/block/DropperBlock.java
+@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.entity.HopperBlockEntity;
+ import net.minecraft.world.level.block.state.BlockBehaviour;
+ import net.minecraft.world.level.block.state.BlockState;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class DropperBlock extends DispenserBlock {
+     private static final Logger LOGGER = LogUtils.getLogger();
+@@ -39,6 +40,10 @@ public class DropperBlock extends DispenserBlock {
+ 
+     @Override
+     public void dispenseFrom(final ServerLevel level, final BlockState state, final BlockPos pos) {
++        if (AsyncWorldTicker.full(level)) {
++            AsyncWorldTicker.run(() -> this.dispenseFrom(level, state, pos));
++            return;
++        }
+         DispenserBlockEntity blockEntity = level.getBlockEntity(pos, BlockEntityTypes.DROPPER).orElse(null);
+         if (blockEntity == null) {
+             LOGGER.warn("Ignoring dispensing attempt for Dropper without matching block entity at {}", pos);
+diff --git a/net/minecraft/world/level/block/EndGatewayBlock.java b/net/minecraft/world/level/block/EndGatewayBlock.java
+index d962bd8..7ffeb64 100644
+--- a/net/minecraft/world/level/block/EndGatewayBlock.java
++++ b/net/minecraft/world/level/block/EndGatewayBlock.java
+@@ -23,6 +23,7 @@ import net.minecraft.world.level.material.Fluid;
+ import net.minecraft.world.level.portal.TeleportTransition;
+ import net.minecraft.world.phys.Vec3;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class EndGatewayBlock extends BaseEntityBlock implements Portal {
+     protected EndGatewayBlock(final BlockBehaviour.Properties properties) {
+@@ -102,6 +103,9 @@ public class EndGatewayBlock extends BaseEntityBlock implements Portal {
+ 
+     @Override
+     public @Nullable TeleportTransition getPortalDestination(final ServerLevel currentLevel, final Entity entity, final BlockPos portalEntryPos) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getPortalDestination(currentLevel, entity, portalEntryPos));
++        }
+         if (currentLevel.getBlockEntity(portalEntryPos) instanceof TheEndGatewayBlockEntity endGatewayBlockEntity) {
+             Vec3 teleportPosition = endGatewayBlockEntity.getPortalPosition(currentLevel, portalEntryPos);
+             // Leaves start - force void trade
+diff --git a/net/minecraft/world/level/block/EndPortalBlock.java b/net/minecraft/world/level/block/EndPortalBlock.java
+index 7675054..a03266c 100644
+--- a/net/minecraft/world/level/block/EndPortalBlock.java
++++ b/net/minecraft/world/level/block/EndPortalBlock.java
+@@ -27,6 +27,7 @@ import net.minecraft.world.phys.Vec3;
+ import net.minecraft.world.phys.shapes.CollisionContext;
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class EndPortalBlock extends BaseEntityBlock implements Portal {
+     private static final VoxelShape SHAPE = Block.column(16.0, 6.0, 12.0);
+@@ -76,6 +77,9 @@ public class EndPortalBlock extends BaseEntityBlock implements Portal {
+ 
+     @Override
+     public @Nullable TeleportTransition getPortalDestination(final ServerLevel currentLevel, final Entity entity, final BlockPos portalEntryPos) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getPortalDestination(currentLevel, entity, portalEntryPos));
++        }
+         LevelData.RespawnData respawnData = currentLevel.getRespawnData();
+         boolean fromEnd = currentLevel.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.END; // CraftBukkit - SPIGOT-6152: send back to main overworld in custom ends
+         ResourceKey<Level> newDimension = fromEnd ? respawnData.dimension() : Level.END;
+diff --git a/net/minecraft/world/level/block/NetherPortalBlock.java b/net/minecraft/world/level/block/NetherPortalBlock.java
+index d3a67bb..aacc587 100644
+--- a/net/minecraft/world/level/block/NetherPortalBlock.java
++++ b/net/minecraft/world/level/block/NetherPortalBlock.java
+@@ -42,6 +42,7 @@ import net.minecraft.world.phys.shapes.Shapes;
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class NetherPortalBlock extends Block implements Portal {
+     private static final Logger LOGGER = LogUtils.getLogger();
+@@ -138,6 +139,9 @@ public class NetherPortalBlock extends Block implements Portal {
+ 
+     @Override
+     public @Nullable TeleportTransition getPortalDestination(final ServerLevel currentLevel, final Entity entity, final BlockPos portalEntryPos) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getPortalDestination(currentLevel, entity, portalEntryPos));
++        }
+         ResourceKey<Level> newDimension = currentLevel.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER ? Level.OVERWORLD : Level.NETHER; // CraftBukkit
+         ServerLevel newLevel = currentLevel.getServer().getLevel(newDimension);
+         // Paper start - Add EntityPortalReadyEvent
+diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
+index 0e6e9e1..f08dc80 100644
+--- a/net/minecraft/world/level/block/RedstoneWireBlock.java
++++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
+@@ -2,6 +2,8 @@ package net.minecraft.world.level.block;
+ 
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.Maps;
++import io.papermc.paper.redstone.RedstoneWireTurbo;
++import java.util.IdentityHashMap;
+ import java.util.Map;
+ import java.util.Map.Entry;
+ import java.util.function.Function;
+@@ -40,6 +42,7 @@ import net.minecraft.world.phys.shapes.CollisionContext;
+ import net.minecraft.world.phys.shapes.Shapes;
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class RedstoneWireBlock extends Block {
+     public static final EnumProperty<RedstoneSide> NORTH = BlockStateProperties.NORTH_REDSTONE;
+@@ -63,7 +66,9 @@ public class RedstoneWireBlock extends Block {
+     private final Function<BlockState, VoxelShape> shapes;
+     private final BlockState crossState;
+     private final RedstoneWireEvaluator evaluator = new DefaultRedstoneWireEvaluator(this);
++    // Eigencraft writes the public flag directly on the coordinator. Workers never mutate it.
+     public boolean shouldSignal = true;
++    private final ThreadLocal<Boolean> workerShouldSignal = ThreadLocal.withInitial(() -> true);
+ 
+     public RedstoneWireBlock(final BlockBehaviour.Properties properties) {
+         super(properties);
+@@ -264,7 +269,35 @@ public class RedstoneWireBlock extends Block {
+ 
+     // Paper start - Optimize redstone (Eigencraft)
+     // The bulk of the new functionality is found in RedstoneWireTurbo.java
+-    io.papermc.paper.redstone.RedstoneWireTurbo turbo = new io.papermc.paper.redstone.RedstoneWireTurbo(this);
++    private RedstoneWireTurbo turbo = new RedstoneWireTurbo(this);
++    private final Map<Level, RedstoneWireTurbo> activeWalks = new IdentityHashMap<>();
++
++    private void updateTurbo(final Level level, final BlockPos pos, final BlockState state, final @Nullable BlockPos source) {
++        // The queue and shouldSignal writes in RedstoneWireTurbo must stay together, including callbacks.
++        if (AsyncWorldTicker.full(level)) {
++            AsyncWorldTicker.run(() -> this.updateTurbo(level, pos, state, source));
++            return;
++        }
++        final RedstoneWireTurbo active = this.activeWalks.get(level);
++        if (active != null) {
++            active.updateSurroundingRedstone(level, pos, state, source);
++            return;
++        }
++        // Same-world recursion joins its existing walk. A plugin may synchronously update a different world.
++        final RedstoneWireTurbo walk = this.activeWalks.isEmpty() ? this.turbo : new RedstoneWireTurbo(this);
++        final boolean previous = this.shouldSignal;
++        if (!this.activeWalks.isEmpty()) this.shouldSignal = true;
++        this.activeWalks.put(level, walk);
++        try {
++            walk.updateSurroundingRedstone(level, pos, state, source);
++        } catch (RuntimeException | Error failure) {
++            if (walk == this.turbo) this.turbo = new RedstoneWireTurbo(this); // Discard an unfinished walk.
++            throw failure;
++        } finally {
++            this.activeWalks.remove(level);
++            this.shouldSignal = previous;
++        }
++    }
+ 
+     /*
+      * Modified version of pre-existing updateSurroundingRedstone, which is called from
+@@ -280,7 +313,7 @@ public class RedstoneWireBlock extends Block {
+             if (orientation != null) {
+                 source = pos.relative(orientation.getFront().getOpposite());
+             }
+-            turbo.updateSurroundingRedstone(worldIn, pos, state, source);
++            this.updateTurbo(worldIn, pos, state, source);
+             return;
+         }
+         updatePowerStrength(worldIn, pos, state, orientation, blockAdded);
+@@ -326,11 +359,22 @@ public class RedstoneWireBlock extends Block {
+         }
+     }
+ 
++    private boolean shouldSignal() {
++        return AsyncWorldTicker.isFullWorker() ? this.workerShouldSignal.get() : this.shouldSignal;
++    }
++
+     public int getBlockSignal(final Level level, final BlockPos pos) {
+-        this.shouldSignal = false;
+-        int blockSignal = level.getBestNeighborSignal(pos);
+-        this.shouldSignal = true;
+-        return blockSignal;
++        // Nested evaluations inherit suppression; only the outermost query restores it.
++        if (!this.shouldSignal()) return level.getBestNeighborSignal(pos);
++        final boolean worker = AsyncWorldTicker.isFullWorker();
++        if (worker) this.workerShouldSignal.set(false);
++        else this.shouldSignal = false;
++        try {
++            return level.getBestNeighborSignal(pos);
++        } finally {
++            if (worker) this.workerShouldSignal.set(true);
++            else this.shouldSignal = true;
++        }
+     }
+ 
+     private void checkCornerChangeAt(final Level level, final BlockPos pos) {
+@@ -444,12 +488,12 @@ public class RedstoneWireBlock extends Block {
+ 
+     @Override
+     protected int getDirectSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
+-        return !this.shouldSignal ? Redstone.SIGNAL_MIN : state.getSignal(level, pos, direction);
++        return !this.shouldSignal() ? Redstone.SIGNAL_MIN : state.getSignal(level, pos, direction);
+     }
+ 
+     @Override
+     protected int getSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
+-        if (this.shouldSignal && direction != Direction.DOWN) {
++        if (this.shouldSignal() && direction != Direction.DOWN) {
+             int power = this.ownSignal(state, level, pos);
+             if (power == 0) {
+                 return Redstone.SIGNAL_MIN;
+@@ -484,7 +528,7 @@ public class RedstoneWireBlock extends Block {
+ 
+     @Override
+     protected boolean isSignalSource(final BlockState state) {
+-        return this.shouldSignal;
++        return this.shouldSignal();
+     }
+ 
+     public static int getColorForPower(final int power) {
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 8adc561..5b2b446 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -27,6 +27,7 @@ import net.minecraft.world.level.storage.ValueInput;
+ import net.minecraft.world.level.storage.ValueOutput;
+ import net.minecraft.world.phys.AABB;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ // Leaves start - Lithium Sleeping Block Entity
+ import java.util.Objects;
+ import net.minecraft.world.level.chunk.LevelChunk;
+@@ -53,6 +54,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     public static final int MOVE_ITEM_SPEED = 8;
+     public static final int HOPPER_CONTAINER_SIZE = 5;
+     private static final int[][] CACHED_SLOTS = new int[54][];
++    static {
++        java.util.Arrays.setAll(CACHED_SLOTS, HopperBlockEntity::createFlatSlots);
++    }
+     private static final int NO_COOLDOWN_TIME = -1;
+     private static final Component DEFAULT_NAME = Component.translatable("container.hopper");
+     private NonNullList<ItemStack> items = NonNullList.withSize(5, ItemStack.EMPTY);
+@@ -105,7 +109,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     public void setChanged() {
+         super.setChanged();
+         if (org.snowballmc.snowball.LeavesConfig.protocol.pca.enable) {
+-            org.snowballmc.snowball.protocol.PcaSyncProtocol.syncBlockEntityToClient(this);
++            AsyncWorldTicker.run(() -> org.snowballmc.snowball.protocol.PcaSyncProtocol.syncBlockEntityToClient(this));
+         }
+     }
+     // Leaves end - pca
+@@ -221,6 +225,11 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         }
+ 
+         if (!entity.isOnCooldown() && state.getValue(HopperBlock.ENABLED)) {
++            // A search listener can redirect a transfer to a different world. Keep the whole transfer together.
++            if (AsyncWorldTicker.full(level)
++                && (hasTransferListeners(level) || org.snowballmc.snowball.util.HopperCounter.isEnabled())) {
++                return AsyncWorldTicker.call(() -> tryMoveItems(level, pos, state, entity, action));
++            }
+             boolean changed = false;
+             final int fullState = getFullState(entity); // Paper - Perf: Optimize Hoppers
+             if (fullState != HOPPER_EMPTY) { // Paper - Perf: Optimize Hoppers
+@@ -258,7 +267,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 setChanged(level, pos, state);
+                     // Leaves start - pca
+                     if (org.snowballmc.snowball.LeavesConfig.protocol.pca.enable) {
+-                        org.snowballmc.snowball.protocol.PcaSyncProtocol.syncBlockEntityToClient(entity);
++                        AsyncWorldTicker.run(() -> org.snowballmc.snowball.protocol.PcaSyncProtocol.syncBlockEntityToClient(entity));
+                     }
+                     // Leaves end - pca
+                 return true;
+@@ -601,18 +610,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return worldlyContainer.getSlotsForFace(direction);
+         } else {
+             int containerSize = container.getContainerSize();
+-            if (containerSize < CACHED_SLOTS.length) {
+-                int[] cachedSlots = CACHED_SLOTS[containerSize];
+-                if (cachedSlots != null) {
+-                    return cachedSlots;
+-                }
+-
+-                int[] slots = createFlatSlots(containerSize);
+-                CACHED_SLOTS[containerSize] = slots;
+-                return slots;
+-            } else {
+-                return createFlatSlots(containerSize);
+-            }
++            return containerSize < CACHED_SLOTS.length ? CACHED_SLOTS[containerSize] : createFlatSlots(containerSize);
+         }
+     }
+ 
+@@ -641,6 +639,10 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+ 
+     public static boolean suckInItems(final Level level, final Hopper hopper) {
++        // Hopper minecarts also enter here directly, without tryMoveItems.
++        if (AsyncWorldTicker.full(level) && hasTransferListeners(level)) {
++            return AsyncWorldTicker.call(() -> suckInItems(level, hopper));
++        }
+         BlockPos blockPos = BlockPos.containing(hopper.getLevelX(), hopper.getLevelY() + 1.0, hopper.getLevelZ());
+         BlockState blockState = level.getBlockState(blockPos);
+         Container container = org.snowballmc.snowball.LeavesConfig.performance.sleepingBlockEntity ? getExtractInventory(level, hopper, blockPos, blockState) : getSourceContainer(level, hopper, blockPos, blockState); // Leaves - Lithium Sleeping Block Entity
+diff --git a/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java b/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
+index 1093407..d8f3da5 100644
+--- a/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
+@@ -25,6 +25,8 @@ import net.minecraft.world.level.gameevent.PositionSource;
+ import net.minecraft.world.level.storage.ValueInput;
+ import net.minecraft.world.level.storage.ValueOutput;
+ import net.minecraft.world.phys.Vec3;
++import org.bukkit.craftbukkit.event.CraftEventFactory;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class SculkCatalystBlockEntity extends BlockEntity implements GameEventListener.Provider<SculkCatalystBlockEntity.CatalystListener> {
+     private final SculkCatalystBlockEntity.CatalystListener catalystListener;
+@@ -43,9 +45,21 @@ public class SculkCatalystBlockEntity extends BlockEntity implements GameEventLi
+     // Paper end - Fix NPE in SculkBloomEvent world access
+ 
+     public static void serverTick(final Level level, final BlockPos pos, final BlockState state, final SculkCatalystBlockEntity entity) {
+-        org.bukkit.craftbukkit.event.CraftEventFactory.sourceBlockOverride = pos; // CraftBukkit - SPIGOT-7068: Add source block override, not the most elegant way but better than passing down a BlockPos up to five methods deep.
+-        entity.catalystListener.getSculkSpreader().updateCursors(level, pos, level.getRandom(), true);
+-        org.bukkit.craftbukkit.event.CraftEventFactory.sourceBlockOverride = null; // CraftBukkit
++        // SnowBall - SPIGOT-7068 uses a shared source override. Keep active spreads and nested events on the coordinator.
++        final SculkSpreader spreader = entity.catalystListener.getSculkSpreader();
++        if (AsyncWorldTicker.full(level)) {
++            if (!spreader.getCursors().isEmpty()) {
++                AsyncWorldTicker.run(() -> serverTick(level, pos, state, entity));
++            }
++            return;
++        }
++        final BlockPos previous = CraftEventFactory.sourceBlockOverride;
++        CraftEventFactory.sourceBlockOverride = pos;
++        try {
++            spreader.updateCursors(level, pos, level.getRandom(), true);
++        } finally {
++            CraftEventFactory.sourceBlockOverride = previous;
++        }
+     }
+ 
+     @Override
+diff --git a/net/minecraft/world/level/block/piston/PistonBaseBlock.java b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
+index 96d1964..c1b7c3f 100644
+--- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
++++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
+@@ -40,6 +40,7 @@ import net.minecraft.world.phys.shapes.CollisionContext;
+ import net.minecraft.world.phys.shapes.Shapes;
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class PistonBaseBlock extends DirectionalBlock {
+     public static final BooleanProperty EXTENDED = BlockStateProperties.EXTENDED;
+@@ -65,8 +66,8 @@ public class PistonBaseBlock extends DirectionalBlock {
+     public void setPlacedBy(final Level level, final BlockPos pos, final BlockState state, final @Nullable LivingEntity by, final ItemStack itemStack) {
+         if (!level.isClientSide()) {
+             // Leaves start - break bedrock list
+-            if (by instanceof net.minecraft.world.entity.player.Player player) {
+-                org.snowballmc.snowball.util.BreakBedrockList.onPlayerPlacePiston(level, player, pos);
++            if (by instanceof net.minecraft.world.entity.player.Player player && org.snowballmc.snowball.LeavesConfig.modify.bedrockBreakList) {
++                AsyncWorldTicker.run(() -> org.snowballmc.snowball.util.BreakBedrockList.onPlayerPlacePiston(level, player, pos));
+             }
+             // Leaves end - break bedrock list
+             this.checkIfExtend(level, pos, state);
+@@ -225,8 +226,8 @@ public class PistonBaseBlock extends DirectionalBlock {
+                         // Paper end - Fix sticky pistons and BlockPistonRetractEvent
+                         // Leaves start - break bedrock list
+                         BlockPos bedrockBreakPos = pos.relative(direction);
+-                        if (level.getBlockState(bedrockBreakPos).getBlock() == Blocks.BEDROCK) {
+-                            org.snowballmc.snowball.util.BreakBedrockList.onPistonBreakBedrock(level, bedrockBreakPos);
++                        if (level.getBlockState(bedrockBreakPos).getBlock() == Blocks.BEDROCK && org.snowballmc.snowball.LeavesConfig.modify.bedrockBreakList) {
++                            AsyncWorldTicker.run(() -> org.snowballmc.snowball.util.BreakBedrockList.onPistonBreakBedrock(level, bedrockBreakPos));
+                         }
+                         level.removeBlock(bedrockBreakPos, false);
+                         // Leaves end - break bedrock list
+@@ -239,8 +240,8 @@ public class PistonBaseBlock extends DirectionalBlock {
+                 BlockPos headPos = pos.relative(direction);
+                 if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.allowPermanentBlockBreakExploits || level.getBlockState(headPos) == Blocks.PISTON_HEAD.defaultBlockState().setValue(FACING, direction)) { // double check to make sure we're not a headless piston
+                     // Leaves start - break bedrock list
+-                    if (level.getBlockState(headPos).getBlock() == Blocks.BEDROCK) {
+-                        org.snowballmc.snowball.util.BreakBedrockList.onPistonBreakBedrock(level, headPos);
++                    if (level.getBlockState(headPos).getBlock() == Blocks.BEDROCK && org.snowballmc.snowball.LeavesConfig.modify.bedrockBreakList) {
++                        AsyncWorldTicker.run(() -> org.snowballmc.snowball.util.BreakBedrockList.onPistonBreakBedrock(level, headPos));
+                     }
+                     // Leaves end - break bedrock list
+                     level.removeBlock(headPos, false);
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index fc80f24..8b399a8 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -160,12 +160,12 @@ public abstract class BlockBehaviour implements FeatureElement, org.snowballmc.s
+     }
+ 
+     protected void onPlace(final BlockState state, final Level level, final BlockPos pos, final BlockState oldState, final boolean movedByPiston) {
+-        org.spigotmc.AsyncCatcher.catchOp("block onPlace"); // Spigot
++        org.spigotmc.AsyncCatcher.catchOp(level, "block onPlace"); // Spigot
+     }
+ 
+     // Leaves start - behaviour 1.21.1-
+     protected void onRemove(BlockState state, Level level, BlockPos pos, BlockState newState, boolean movedByPiston) {
+-        org.spigotmc.AsyncCatcher.catchOp("block remove"); // Spigot
++        org.spigotmc.AsyncCatcher.catchOp(level, "block remove"); // Spigot
+         if (state.hasBlockEntity() && !state.is(newState.getBlock())) {
+             level.removeBlockEntity(pos);
+         }
+diff --git a/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+index fd4f704..efa21af 100644
+--- a/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -11,6 +11,8 @@ import net.minecraft.util.debug.DebugGameEventInfo;
+ import net.minecraft.util.debug.DebugSubscriptions;
+ import net.minecraft.world.level.chunk.ChunkAccess;
+ import net.minecraft.world.phys.Vec3;
++import org.bukkit.event.world.GenericGameEvent;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class GameEventDispatcher {
+     private final ServerLevel level;
+@@ -24,12 +26,15 @@ public class GameEventDispatcher {
+         BlockPos center = BlockPos.containing(position);
+         // Leaves start - Leaf: Skip GenericGameEvent without listeners
+         if (!org.snowballmc.snowball.LeavesConfig.performance.skipGenericGameEventWithoutListeners
+-            || org.bukkit.event.world.GenericGameEvent.getHandlerList().getRegisteredListeners().length != 0) {
++            || (AsyncWorldTicker.full(this.level) && this.level.snowball$hasGameEventListeners)
++            || org.bukkit.event.world.GenericGameEvent.getHandlerList().hasListeners()) {
+             // CraftBukkit start
+-            org.bukkit.event.world.GenericGameEvent apiEvent = new org.bukkit.event.world.GenericGameEvent(
+-                org.bukkit.craftbukkit.CraftGameEvent.minecraftHolderToBukkit(gameEvent), org.bukkit.craftbukkit.util.CraftLocation.toBukkit(center, this.level),
+-                (context.sourceEntity() == null) ? null : context.sourceEntity().getBukkitEntity(), radius, !org.bukkit.Bukkit.isPrimaryThread());
+-            if (!apiEvent.callEvent()) {
++            // Build the event on the coordinator too: a full world tick is not an asynchronous Bukkit event.
++            final int initialRadius = radius;
++            final GenericGameEvent apiEvent = AsyncWorldTicker.full(this.level)
++                ? AsyncWorldTicker.call(() -> this.callGameEvent(gameEvent, center, context, initialRadius))
++                : this.callGameEvent(gameEvent, center, context, initialRadius);
++            if (apiEvent.isCancelled()) {
+                 return;
+             }
+             radius = apiEvent.getRadius();
+@@ -74,6 +79,14 @@ public class GameEventDispatcher {
+         }
+     }
+ 
++    private GenericGameEvent callGameEvent(final Holder<GameEvent> gameEvent, final BlockPos center, final GameEvent.Context context, final int radius) {
++        GenericGameEvent event = new GenericGameEvent(
++            org.bukkit.craftbukkit.CraftGameEvent.minecraftHolderToBukkit(gameEvent), org.bukkit.craftbukkit.util.CraftLocation.toBukkit(center, this.level),
++            (context.sourceEntity() == null) ? null : context.sourceEntity().getBukkitEntity(), radius, !org.bukkit.Bukkit.isPrimaryThread());
++        event.callEvent();
++        return event;
++    }
++
+     private void handleGameEventMessagesInQueue(final List<GameEvent.ListenerInfo> listenerInfos) {
+         Collections.sort(listenerInfos);
+ 
+diff --git a/net/minecraft/world/level/portal/PortalForcer.java b/net/minecraft/world/level/portal/PortalForcer.java
+index d569769..4eee00b 100644
+--- a/net/minecraft/world/level/portal/PortalForcer.java
++++ b/net/minecraft/world/level/portal/PortalForcer.java
+@@ -18,6 +18,7 @@ import net.minecraft.world.level.block.state.BlockState;
+ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+ import net.minecraft.world.level.border.WorldBorder;
+ import net.minecraft.world.level.levelgen.Heightmap;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public class PortalForcer {
+     public static final int TICKET_RADIUS = 3;
+@@ -46,6 +47,9 @@ public class PortalForcer {
+     }
+ 
+     public Optional<BlockPos> findClosestPortalPosition(final BlockPos approximateExitPos, final WorldBorder worldBorder, final int radius) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.findClosestPortalPosition(approximateExitPos, worldBorder, radius));
++        }
+         PoiManager poiManager = this.level.getPoiManager();
+         // int radius = toNether ? 16 : 128;
+         // CraftBukkit end
+@@ -97,6 +101,9 @@ public class PortalForcer {
+     }
+ 
+     public Optional<BlockUtil.FoundRectangle> createPortal(final BlockPos origin, final Direction.Axis portalAxis, final net.minecraft.world.entity.@org.jspecify.annotations.Nullable Entity entity, final int createRadius) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.createPortal(origin, portalAxis, entity, createRadius));
++        }
+         // CraftBukkit end
+         Direction direction = Direction.get(Direction.AxisDirection.POSITIVE, portalAxis);
+         double closestFullDistanceSqr = -1.0;
+diff --git a/net/minecraft/world/level/portal/TeleportTransition.java b/net/minecraft/world/level/portal/TeleportTransition.java
+index 4e4640d..59eb073 100644
+--- a/net/minecraft/world/level/portal/TeleportTransition.java
++++ b/net/minecraft/world/level/portal/TeleportTransition.java
+@@ -10,6 +10,7 @@ import net.minecraft.world.entity.Relative;
+ import net.minecraft.world.level.block.LevelEvent;
+ import net.minecraft.world.level.storage.LevelData;
+ import net.minecraft.world.phys.Vec3;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ 
+ public record TeleportTransition(
+     ServerLevel newLevel,
+@@ -161,6 +162,9 @@ public record TeleportTransition(
+     }
+ 
+     public static TeleportTransition createDefault(final ServerPlayer player, final TeleportTransition.PostTeleportTransition postTeleportTransition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> createDefault(player, postTeleportTransition));
++        }
+         ServerLevel newLevel = player.level().getServer().findRespawnDimension();
+         LevelData.RespawnData respawnData = newLevel.getRespawnData();
+         return new TeleportTransition(
+@@ -177,6 +181,9 @@ public record TeleportTransition(
+     }
+ 
+     public static TeleportTransition missingRespawnBlock(final ServerPlayer player, final TeleportTransition.PostTeleportTransition postTeleportTransition) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> missingRespawnBlock(player, postTeleportTransition));
++        }
+         ServerLevel newLevel = player.level().getServer().findRespawnDimension();
+         LevelData.RespawnData respawnData = newLevel.getRespawnData();
+         return new TeleportTransition(
+diff --git a/net/minecraft/world/scores/Scoreboard.java b/net/minecraft/world/scores/Scoreboard.java
+index 6bf2fc9..379ef97 100644
+--- a/net/minecraft/world/scores/Scoreboard.java
++++ b/net/minecraft/world/scores/Scoreboard.java
+@@ -12,7 +12,6 @@ import it.unimi.dsi.fastutil.objects.Reference2ObjectMap;
+ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+ import java.util.ArrayList;
+ import java.util.Collection;
+-import java.util.Collections;
+ import java.util.EnumMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -25,6 +24,7 @@ import net.minecraft.world.entity.player.Player;
+ import net.minecraft.world.scores.criteria.ObjectiveCriteria;
+ import org.apache.commons.lang3.mutable.MutableBoolean;
+ import org.jspecify.annotations.Nullable;
++import org.snowballmc.snowball.experimental.world.AsyncWorldTicker;
+ import org.slf4j.Logger;
+ 
+ public class Scoreboard {
+@@ -49,6 +49,9 @@ public class Scoreboard {
+         final boolean displayAutoUpdate,
+         final @Nullable NumberFormat numberFormat
+     ) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.addObjective(name, criteria, displayName, renderType, displayAutoUpdate, numberFormat));
++        }
+         if (this.objectivesByName.containsKey(name)) {
+             throw new IllegalArgumentException("An objective with the name '" + name + "' already exists!");
+         }
+@@ -61,7 +64,15 @@ public class Scoreboard {
+     }
+ 
+     public final void forAllObjectives(final ObjectiveCriteria criteria, final ScoreHolder name, final Consumer<ScoreAccess> operation) {
+-        this.objectivesByCriteria.getOrDefault(criteria, Collections.emptyList()).forEach(o -> operation.accept(this.getOrCreatePlayerScore(name, o, true)));
++        // Workers only read while the coordinator is idle. Do not park for unused stat criteria.
++        final List<Objective> objectives = this.objectivesByCriteria.get(criteria);
++        if (objectives == null || objectives.isEmpty()) return;
++        if (AsyncWorldTicker.isFullWorker()) {
++            // Recheck after parking: another callback may have changed the objectives.
++            AsyncWorldTicker.run(() -> this.forAllObjectives(criteria, name, operation));
++            return;
++        }
++        objectives.forEach(o -> operation.accept(this.getOrCreatePlayerScore(name, o, true)));
+     }
+ 
+     private PlayerScores getOrCreatePlayerInfo(final String name) {
+@@ -73,6 +84,9 @@ public class Scoreboard {
+     }
+ 
+     public ScoreAccess getOrCreatePlayerScore(final ScoreHolder scoreHolder, final Objective objective, final boolean forceWritable) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.getOrCreatePlayerScore(scoreHolder, objective, forceWritable));
++        }
+         final boolean canModify = forceWritable || !objective.getCriteria().isReadOnly();
+         PlayerScores playerScore = this.getOrCreatePlayerInfo(scoreHolder.getScoreboardName());
+         final MutableBoolean requiresSync = new MutableBoolean();
+@@ -83,8 +97,21 @@ public class Scoreboard {
+                 return score.value();
+             }
+ 
++            // ScoreAccess can outlive its lookup. Keep read-modify-write and notification in one handoff.
++            @Override
++            public int add(final int count) {
++                if (AsyncWorldTicker.isFullWorker()) {
++                    return AsyncWorldTicker.call(() -> this.add(count));
++                }
++                return ScoreAccess.super.add(count);
++            }
++
+             @Override
+             public void set(final int value) {
++                if (AsyncWorldTicker.isFullWorker()) {
++                    AsyncWorldTicker.run(() -> this.set(value));
++                    return;
++                }
+                 if (!canModify) {
+                     throw new IllegalStateException("Cannot modify read-only score");
+                 }
+@@ -115,6 +142,10 @@ public class Scoreboard {
+ 
+             @Override
+             public void display(final @Nullable Component display) {
++                if (AsyncWorldTicker.isFullWorker()) {
++                    AsyncWorldTicker.run(() -> this.display(display));
++                    return;
++                }
+                 if (requiresSync.isTrue() || !Objects.equals(display, score.display())) {
+                     score.display(display);
+                     this.sendScoreToPlayers();
+@@ -123,6 +154,10 @@ public class Scoreboard {
+ 
+             @Override
+             public void numberFormatOverride(final @Nullable NumberFormat numberFormat) {
++                if (AsyncWorldTicker.isFullWorker()) {
++                    AsyncWorldTicker.run(() -> this.numberFormatOverride(numberFormat));
++                    return;
++                }
+                 score.numberFormat(numberFormat);
+                 this.sendScoreToPlayers();
+             }
+@@ -143,6 +178,10 @@ public class Scoreboard {
+             }
+ 
+             private void setLocked(final boolean locked) {
++                if (AsyncWorldTicker.isFullWorker()) {
++                    AsyncWorldTicker.run(() -> this.setLocked(locked));
++                    return;
++                }
+                 score.setLocked(locked);
+                 if (requiresSync.isTrue()) {
+                     this.sendScoreToPlayers();
+@@ -187,6 +226,12 @@ public class Scoreboard {
+     }
+ 
+     public void resetAllPlayerScores(final ScoreHolder player) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            if (this.playerScores.containsKey(player.getScoreboardName())) {
++                AsyncWorldTicker.run(() -> this.resetAllPlayerScores(player));
++            }
++            return;
++        }
+         PlayerScores removed = this.playerScores.remove(player.getScoreboardName());
+         if (removed != null) {
+             this.onPlayerRemoved(player);
+@@ -196,6 +241,10 @@ public class Scoreboard {
+     public void resetSinglePlayerScore(final ScoreHolder player, final Objective objective) {
+         PlayerScores scores = this.playerScores.get(player.getScoreboardName());
+         if (scores != null) {
++            if (AsyncWorldTicker.isFullWorker()) {
++                AsyncWorldTicker.run(() -> this.resetSinglePlayerScore(player, objective));
++                return;
++            }
+             boolean hasRemoved = scores.remove(objective);
+             if (!scores.hasScores()) {
+                 PlayerScores removedPlayer = this.playerScores.remove(player.getScoreboardName());
+@@ -214,6 +263,10 @@ public class Scoreboard {
+     }
+ 
+     public void removeObjective(final Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.removeObjective(objective));
++            return;
++        }
+         this.objectivesByName.remove(objective.getName());
+ 
+         for (DisplaySlot value : DisplaySlot.values()) {
+@@ -235,6 +288,10 @@ public class Scoreboard {
+     }
+ 
+     public void setDisplayObjective(final DisplaySlot slot, final @Nullable Objective objective) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.setDisplayObjective(slot, objective));
++            return;
++        }
+         this.displayObjectives.put(slot, objective);
+     }
+ 
+@@ -247,6 +304,9 @@ public class Scoreboard {
+     }
+ 
+     public PlayerTeam addPlayerTeam(final String name) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.addPlayerTeam(name));
++        }
+         PlayerTeam team = this.getPlayerTeam(name);
+         if (team != null) {
+             LOGGER.warn("Requested creation of existing team '{}'", name);
+@@ -260,6 +320,10 @@ public class Scoreboard {
+     }
+ 
+     public void removePlayerTeam(final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.removePlayerTeam(team));
++            return;
++        }
+         this.teamsByName.remove(team.getName());
+ 
+         for (String player : team.getPlayers()) {
+@@ -271,6 +335,9 @@ public class Scoreboard {
+     }
+ 
+     public boolean addPlayerToTeam(final String player, final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            return AsyncWorldTicker.call(() -> this.addPlayerToTeam(player, team));
++        }
+         if (this.getPlayersTeam(player) != null) {
+             this.removePlayerFromTeam(player);
+         }
+@@ -292,6 +359,9 @@ public class Scoreboard {
+     public boolean removePlayerFromTeam(final String player) {
+         PlayerTeam team = this.getPlayersTeam(player);
+         if (team != null) {
++            if (AsyncWorldTicker.isFullWorker()) {
++                return AsyncWorldTicker.call(() -> this.removePlayerFromTeam(player));
++            }
+             this.removePlayerFromTeam(player, team);
+             return true;
+         } else {
+@@ -300,6 +370,10 @@ public class Scoreboard {
+     }
+ 
+     public void removePlayerFromTeam(final String player, final PlayerTeam team) {
++        if (AsyncWorldTicker.isFullWorker()) {
++            AsyncWorldTicker.run(() -> this.removePlayerFromTeam(player, team));
++            return;
++        }
+         if (this.getPlayersTeam(player) != team) {
+             throw new IllegalStateException("Player is either on another team or not on any team. Cannot remove from team '" + team.getName() + "'.");
+         }
+@@ -360,6 +434,13 @@ public class Scoreboard {
+ 
+     public void entityRemoved(final Entity entity) {
+         if (!(entity instanceof Player) && !entity.isAlive()) {
++            if (AsyncWorldTicker.isFullWorker()) {
++                final String name = entity.getScoreboardName();
++                if (this.playerScores.containsKey(name) || this.teamsByPlayer.containsKey(name)) {
++                    AsyncWorldTicker.run(() -> this.entityRemoved(entity));
++                }
++                return;
++            }
+             this.resetAllPlayerScores(entity);
+             this.removePlayerFromTeam(entity.getScoreboardName());
+         }
